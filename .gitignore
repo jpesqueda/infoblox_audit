@@ -1,0 +1,32 @@
+# Credenciales y configuración local: nunca subir
+infoblox.ini
+.infoblox.ini
+*.ini
+!infoblox.ini.example
+.env
+*.pem
+*.crt
+*.key
+
+# Reportes generados (pueden contener datos del Grid)
+infoblox_audit_*/
+reporte_*/
+*.csv
+*.html
+*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Editores / SO
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,9 @@
+# Copia este archivo a ~/.infoblox.ini y protégelo: chmod 600 ~/.infoblox.ini
+# Lo ideal es dejar la contraseña fuera y usar INFOBLOX_PASSWORD o el prompt.
+[infoblox]
+host = gm.tuempresa.local
+user = auditor_ro
+# password =
+wapi_version = auto
+verify_ssl = true
+# ca_bundle = /ruta/al/ca-del-grid.pem

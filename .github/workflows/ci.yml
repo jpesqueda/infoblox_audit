@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint y smoke test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+
+      - name: Lint (ruff, errores de sintaxis y pyflakes)
+        run: ruff check --select E9,F .
+
+      - name: Compilar
+        run: python -m py_compile infoblox_audit.py
+
+      - name: Smoke test de la CLI (sin acceso a Infoblox)
+        run: |
+          python infoblox_audit.py --help
+          python infoblox_audit.py --version
+          for cmd in info structure ipam dhcp dns search audit report; do
+            echo "::group::$cmd --help"
+            python infoblox_audit.py "$cmd" --help
+            echo "::endgroup::"
+          done
+
+      - name: Verificar que no se suban credenciales
+        run: |
+          if git ls-files | grep -E '(^|/)\.?infoblox\.ini$'; then
+            echo "::error::Hay un infoblox.ini real en el repositorio"; exit 1
+          fi
