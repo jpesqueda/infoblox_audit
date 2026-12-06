@@ -1,6 +1,19 @@
 name: Publicar en PyPI
 
+# Flujo normal: sube __version__ en infoblox_audit.py y haz push a main.
+# Cuando el CI de ese push termina en verde, este workflow:
+#   1. lee __version__ y, si el tag vX.Y.Z todavía no existe,
+#   2. construye el paquete y lo publica en PyPI (Trusted Publishing, entorno pypi),
+#   3. crea el tag vX.Y.Z y el release de GitHub con notas automáticas y los archivos.
+# Si el tag ya existe no hace nada. También sigue funcionando publicar un release
+# a mano en GitHub (el tag debe coincidir con __version__).
+# Ejecutarlo a mano (workflow_dispatch) desde main reintenta la versión actual.
+
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
@@ -8,26 +21,74 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: Detectar versión nueva
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+      create_release: ${{ steps.v.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - id: v
+        name: Leer __version__ y comprobar el tag
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          VERSION=$(python3 -c "import ast; t=ast.parse(open('infoblox_audit.py').read()); print(next(n.value.value for n in t.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == '__version__'))")
+          SHA=$(git rev-parse HEAD)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "__version__=$VERSION commit=$SHA evento=$EVENT"
+
+          if [ "$EVENT" = "release" ]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [ "$VERSION" != "$TAG" ]; then
+              echo "::error::El tag ($GITHUB_REF_NAME) no coincide con __version__ ($VERSION)"; exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "create_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" "refs/tags/$VERSION" >/dev/null; then
+            echo "El tag de la versión $VERSION ya existe: no hay nada que publicar."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "create_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Versión nueva $VERSION: se publicará y se creará el release v$VERSION."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "create_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Construir paquete
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Verificar que la versión coincide con el tag
-        if: github.event_name == 'release'
-        run: |
-          VERSION=$(python -c "import ast,sys; t=ast.parse(open('infoblox_audit.py').read()); print(next(n.value.value for n in t.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == '__version__'))")
-          TAG="${GITHUB_REF_NAME#v}"
-          echo "__version__=$VERSION tag=$TAG"
-          if [ "$VERSION" != "$TAG" ]; then
-            echo "::error::El tag ($GITHUB_REF_NAME) no coincide con __version__ ($VERSION)"; exit 1
-          fi
 
       - name: Construir sdist y wheel
         run: |
@@ -42,12 +103,11 @@ jobs:
 
   publish:
     name: Publicar en PyPI
-    needs: build
-    if: github.event_name == 'release'
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/infoblox-audit
+      url: https://pypi.org/project/infoblox-audit/${{ needs.prepare.outputs.version }}/
     permissions:
       id-token: write   # necesario para Trusted Publishing (OIDC)
     steps:
@@ -57,3 +117,30 @@ jobs:
           path: dist/
 
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true   # permite reintentar si PyPI ya tiene esta versión
+
+  release:
+    name: Crear tag y release en GitHub
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Crear release v${{ needs.prepare.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "v$VERSION" \
+            --generate-notes

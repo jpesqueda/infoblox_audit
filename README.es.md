@@ -184,6 +184,18 @@ otros, así que la búsqueda es más rápida.
 - Probado contra un WAPI simulado, no contra un Grid real. Si algún campo o filtro se
   comporta distinto en tu versión, corre con `-v` y abre un issue con el aviso.
 
+## Publicar versiones
+
+Las versiones se publican solas. Para sacar una nueva:
+
+1. Sube `__version__` en `infoblox_audit.py` (p. ej. `1.0.2`) y haz push a `main`.
+2. Cuando el CI pasa, el workflow `publish.yml` ve que el tag `v1.0.2` no existe todavía,
+   publica el paquete en [PyPI](https://pypi.org/project/infoblox-audit/) con Trusted
+   Publishing y luego crea el tag `v1.0.2` y el release de GitHub con notas automáticas.
+
+Un push que no cambia la versión no publica nada. Para reintentar una publicación
+fallida, ejecuta a mano el workflow *Publicar en PyPI* desde la pestaña Actions sobre `main`.
+
 ## Licencia
 
 MIT

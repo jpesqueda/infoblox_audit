@@ -161,6 +161,18 @@ it is faster.
 - Tested against a simulated WAPI, not a live Grid. If a field or filter behaves
   differently on your version, run with `-v` and open an issue with the warning.
 
+## Releasing
+
+Releases are automated. To publish a new version:
+
+1. Bump `__version__` in `infoblox_audit.py` (e.g. `1.0.2`) and push to `main`.
+2. When CI passes, the `publish.yml` workflow sees that tag `v1.0.2` does not exist yet,
+   publishes the package to [PyPI](https://pypi.org/project/infoblox-audit/) via Trusted
+   Publishing, and then creates the `v1.0.2` tag and GitHub release with generated notes.
+
+Pushes that do not change the version do nothing. To retry a failed release, run the
+*Publicar en PyPI* workflow manually from the Actions tab on `main`.
+
 ## License
 
 MIT
