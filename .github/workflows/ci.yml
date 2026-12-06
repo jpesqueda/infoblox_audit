@@ -53,6 +53,7 @@ jobs:
           twine check --strict dist/*
           pip install dist/*.whl
           infoblox_audit --version
+          infoblox-audit --version
 
       - name: Verificar que no se suban credenciales
         run: |

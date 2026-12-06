@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "infoblox-audit"
 dynamic = ["version"]
-description = "Auditoría de solo lectura de Infoblox NIOS vía WAPI: estructura del Grid, IPAM, DHCP, DNS, búsqueda y reportes HTML/JSON/CSV."
+description = "Read-only Infoblox NIOS audit through WAPI: Grid structure, IPAM, DHCP, DNS, bulk search and HTML/JSON/CSV reports, with an interactive mode."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "jpesqueda" }]
-dependencies = ["requests>=2.28"]
+dependencies = ["requests>=2.28", "tabulate>=0.9"]
 keywords = ["infoblox", "nios", "wapi", "ipam", "dns", "dhcp", "audit"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -20,13 +20,13 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Topic :: System :: Networking",
     "Topic :: System :: Systems Administration",
-    "Natural Language :: Spanish",
+    "Natural Language :: English",
     "Operating System :: OS Independent",
 ]
 
 [project.urls]
 Homepage = "https://github.com/jpesqueda/infoblox_audit"
-Documentation = "https://github.com/jpesqueda/infoblox_audit/blob/main/GUIA.md"
+Documentation = "https://github.com/jpesqueda/infoblox_audit/blob/main/GUIDE.md"
 Issues = "https://github.com/jpesqueda/infoblox_audit/issues"
 
 [project.scripts]

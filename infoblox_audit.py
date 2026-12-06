@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
 """
-infoblox_audit - Auditoría de solo lectura de Infoblox NIOS vía WAPI.
+infoblox-audit - Read-only audit of Infoblox NIOS through the WAPI REST API.
 
-Comandos:
-    info       Versión WAPI, Grid y miembros (con estado de servicios)
-    structure  Árbol del Grid: miembros, network views, contenedores, redes,
-               rangos, vistas DNS y zonas
-    ipam       Redes y contenedores con utilización y atributos extensibles
-    dhcp       Rangos, failover, miembros DHCP, fixed addresses, leases
-    dns        Vistas, zonas (auth/forward/delegated/stub), NS groups, registros
-    search     Búsqueda global por FQDN, IP o texto (DNS + IPAM + DHCP)
-    audit      Hallazgos: utilización alta, servicios caídos, objetos
-               deshabilitados, rangos sin servidor, higiene de datos...
-    report     Todo lo anterior a una carpeta: JSON + HTML + CSV
+Commands:
+    info       WAPI version, Grid and members (with service status)
+    structure  Grid tree: members, network views, containers, networks,
+               ranges, DNS views and zones
+    ipam       Networks and containers with utilization and extensible attributes
+    dhcp       Ranges, failover, DHCP members, fixed addresses, leases
+    dns        DNS views, zones (auth/forward/delegated/stub), NS groups, records
+    search     Search by FQDN, IP, MAC or text, one entry or a hostfile
+    audit      Findings: high utilization, failed services, disabled objects,
+               ranges without a server, data hygiene...
+    report     Everything above into a folder: HTML + JSON + CSV
 
-Ejemplos:
-    python infoblox_audit.py info
-    python infoblox_audit.py structure --network-view default
-    python infoblox_audit.py ipam --min-util 80
-    python infoblox_audit.py dns --zone peski.mx
-    python infoblox_audit.py search peskicorp.peski.mx
-    python infoblox_audit.py audit --warn 75 --crit 90
-    python infoblox_audit.py report --out ./reporte_infoblox
+Run it with no command to use the interactive mode:
+    infoblox-audit --url gm.example.com
 
-Configuración (prioridad): argumentos > variables de entorno INFOBLOX_* >
-~/.infoblox.ini (sección [infoblox]). Si falta la contraseña se pide sin
-mostrarla. Todas las consultas son GET: la herramienta nunca modifica el Grid.
+Examples:
+    infoblox-audit info --url gm.example.com -u auditor_ro
+    infoblox-audit structure --network-view default
+    infoblox-audit search host.example.com 10.20.30.40 aa:bb:cc:dd:ee:ff
+    infoblox-audit search -hf hosts.txt --type dns,dhcp
+    infoblox-audit audit --type dhcp --min-severity WARN
+    infoblox-audit report --out ./infoblox_report
+
+Configuration (priority): command-line options > INFOBLOX_* environment
+variables > ~/.infoblox.ini ([infoblox] section). A missing user or password
+is prompted for (the password is never echoed). Every request is a GET: the
+tool never changes anything on the Grid.
 """
 
 from __future__ import annotations
@@ -47,16 +50,25 @@ from typing import Any, Callable, Iterable
 
 import requests
 
-__version__ = "1.0.0"
+try:
+    from tabulate import tabulate as _tabulate
+except ImportError:  # tabulate is optional: there is a built-in fallback
+    _tabulate = None
+
+__version__ = "1.0.1"
+PROG = "infoblox-audit"
 DEFAULT_WAPI_VERSION = "auto"
 FALLBACK_WAPI_VERSION = "2.12"
 DEFAULT_TIMEOUT = 60
 PAGE_SIZE = 1000
 DEFAULT_LIMIT = 100000
+SECTIONS = ("dns", "ipam", "dhcp")             # values accepted by search --type
+AUDIT_AREAS = ("grid", "dns", "ipam", "dhcp")  # values accepted by audit --type
+PROMPT = "\0prompt"                            # -p given without a value
 
 
 # ==========================================================================
-# Configuración
+# Configuration
 # ==========================================================================
 
 def _truthy(value: str | None, default: bool = True) -> bool:
@@ -65,49 +77,70 @@ def _truthy(value: str | None, default: bool = True) -> bool:
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
-def load_config(args: argparse.Namespace) -> dict[str, Any]:
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        val = input(f"{prompt}{suffix}: ").strip()
+    except EOFError:
+        val = ""
+    return val or default
+
+
+def load_config(args: argparse.Namespace, interactive: bool = False) -> dict[str, Any]:
     ini = configparser.ConfigParser()
     ini_path = args.config or os.path.expanduser("~/.infoblox.ini")
     if os.path.exists(ini_path):
         ini.read(ini_path)
     sec = ini["infoblox"] if ini.has_section("infoblox") else {}
 
-    def pick(cli_val, env_name, ini_key, default=None):
+    def pick(cli_val, env_names, ini_keys, default=None):
         if cli_val not in (None, ""):
             return cli_val
-        if os.environ.get(env_name):
-            return os.environ[env_name]
-        if sec and sec.get(ini_key):
-            return sec.get(ini_key)
+        for env in env_names:
+            if os.environ.get(env):
+                return os.environ[env]
+        for key in ini_keys:
+            if sec and sec.get(key):
+                return sec.get(key)
         return default
 
-    host = pick(args.host, "INFOBLOX_HOST", "host")
-    user = pick(args.user, "INFOBLOX_USER", "user")
-    password = pick(None, "INFOBLOX_PASSWORD", "password")
-    version = pick(args.wapi_version, "INFOBLOX_WAPI_VERSION", "wapi_version",
+    can_ask = interactive or sys.stdin.isatty()
+    url = pick(args.url, ["INFOBLOX_URL", "INFOBLOX_HOST"], ["url", "host"])
+    if not url and can_ask:
+        url = _ask("Infoblox URL (Grid Master)")
+    if not url:
+        sys.exit("Missing Grid Master URL: use --url, INFOBLOX_URL or ~/.infoblox.ini")
+
+    user = pick(args.user, ["INFOBLOX_USER"], ["user"])
+    if not user and can_ask:
+        user = _ask("Username")
+    if not user:
+        sys.exit("Missing user: use -u/--user, INFOBLOX_USER or ~/.infoblox.ini")
+
+    if args.password == PROMPT:
+        password = None
+    else:
+        password = pick(args.password, ["INFOBLOX_PASSWORD"], ["password"])
+    if not password:
+        password = getpass.getpass("Password: ")
+
+    version = pick(args.wapi_version, ["INFOBLOX_WAPI_VERSION"], ["wapi_version"],
                    DEFAULT_WAPI_VERSION)
-    ca_bundle = pick(None, "INFOBLOX_CA_BUNDLE", "ca_bundle")
-    verify: bool | str = _truthy(pick(None, "INFOBLOX_VERIFY_SSL", "verify_ssl"))
+    ca_bundle = pick(None, ["INFOBLOX_CA_BUNDLE"], ["ca_bundle"])
+    verify: bool | str = _truthy(pick(None, ["INFOBLOX_VERIFY_SSL"], ["verify_ssl"]))
     if args.insecure:
         verify = False
     elif verify and ca_bundle:
         verify = ca_bundle
 
-    if not host:
-        sys.exit("Falta el host del Grid: usa --host, INFOBLOX_HOST o ~/.infoblox.ini")
-    if not user:
-        sys.exit("Falta el usuario: usa --user, INFOBLOX_USER o ~/.infoblox.ini")
-    if not password:
-        password = getpass.getpass(f"Contraseña de {user}@{host}: ")
-
-    return {"host": host, "user": user, "password": password,
+    return {"url": url, "user": user, "password": password,
             "version": str(version).lstrip("vV"), "verify": verify,
-            "timeout": int(pick(args.timeout, "INFOBLOX_TIMEOUT", "timeout",
+            "timeout": int(pick(args.timeout, ["INFOBLOX_TIMEOUT"], ["timeout"],
                                 DEFAULT_TIMEOUT))}
 
 
 # ==========================================================================
-# Cliente WAPI de solo lectura, tolerante a diferencias de versión
+# Read-only WAPI client, tolerant of version differences
 # ==========================================================================
 
 class WapiError(Exception):
@@ -120,19 +153,27 @@ def _vtuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", str(v)))
 
 
-class Wapi:
-    """Solo hace GET. Detecta versión, filtra campos que la versión no
-    soporta (vía _schema) y pagina resultados grandes."""
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if not re.match(r"^https?://", url, re.I):
+        url = f"https://{url}"
+    return re.sub(r"/wapi(/v[\d.]+)?/?$", "", url)
 
-    def __init__(self, host: str, user: str, password: str, version: str,
+
+class Wapi:
+    """GET only. Detects the WAPI version, drops fields the version does not
+    support (via _schema) and pages through large result sets."""
+
+    def __init__(self, url: str, user: str, password: str, version: str,
                  verify: bool | str = True, timeout: int = DEFAULT_TIMEOUT,
                  verbose: bool = False):
-        base = host if host.startswith("http") else f"https://{host}"
-        self.root = f"{base.rstrip('/')}/wapi"
+        self.url = normalize_url(url)
+        self.root = f"{self.url}/wapi"
         self.s = requests.Session()
         self.s.auth = (user, password)
         self.s.verify = verify
         self.s.headers["Accept"] = "application/json"
+        self.s.headers["User-Agent"] = f"{PROG}/{__version__}"
         self.timeout = timeout
         self.verbose = verbose
         self.requested_version = version
@@ -156,7 +197,7 @@ class Wapi:
     def _raw(self, url: str, params: dict | None = None) -> Any:
         r = self.s.get(url, params=params, timeout=self.timeout)
         if r.status_code == 401:
-            raise WapiError("401 no autorizado: revisa usuario/contraseña", 401)
+            raise WapiError("401 unauthorized: check user and password", 401)
         if not r.ok:
             try:
                 msg = r.json().get("text") or r.text
@@ -166,11 +207,11 @@ class Wapi:
         try:
             return r.json()
         except ValueError:
-            raise WapiError(f"Respuesta no JSON de {url}")
+            raise WapiError(f"Non-JSON response from {url}")
 
-    # ---- versión ----
+    # ---- version ----
     def negotiate(self) -> str:
-        """Pregunta al Grid qué versiones WAPI soporta y elige una."""
+        """Ask the Grid which WAPI versions it supports and pick one."""
         info = None
         for v in dict.fromkeys([self.version, FALLBACK_WAPI_VERSION, "2.5", "1.0"]):
             try:
@@ -179,9 +220,9 @@ class Wapi:
             except WapiError as e:
                 if e.status == 401:
                     raise
-                self._log(f"_schema en v{v} falló: {e}")
+                self._log(f"_schema on v{v} failed: {e}")
         if not info:
-            self._log(f"No se pudo leer _schema; se usa v{self.version}")
+            self._log(f"Could not read _schema; using v{self.version}")
             return self.version
         self.supported_versions = sorted(info.get("supported_versions", []), key=_vtuple)
         if self.supported_versions:
@@ -191,14 +232,14 @@ class Wapi:
                 older = [v for v in self.supported_versions
                          if _vtuple(v) <= _vtuple(self.requested_version)]
                 new = older[-1] if older else self.supported_versions[-1]
-                print(f"[aviso] El Grid no soporta WAPI v{self.requested_version}; "
-                      f"se usa v{new}", file=sys.stderr)
+                print(f"[warning] The Grid does not support WAPI v{self.requested_version}; "
+                      f"using v{new}", file=sys.stderr)
                 self.version = new
         try:
             objs = self._raw(f"{self.base}/", {"_schema": "1"}).get("supported_objects")
             self.supported_objects = set(objs) if objs else None
         except WapiError as e:
-            self._log(f"supported_objects no disponible: {e}")
+            self._log(f"supported_objects not available: {e}")
         return self.version
 
     def supports(self, objtype: str) -> bool:
@@ -211,15 +252,15 @@ class Wapi:
                 self._schema[objtype] = {f["name"] for f in sch.get("fields", [])
                                          if "r" in f.get("supports", "r")}
             except WapiError as e:
-                self._log(f"_schema de {objtype} no disponible: {e}")
+                self._log(f"_schema of {objtype} not available: {e}")
                 self._schema[objtype] = None
         return self._schema[objtype]
 
-    # ---- lectura ----
+    # ---- read ----
     def get(self, objtype: str, params: dict[str, Any] | None = None,
             fields: Iterable[str] | None = None, limit: int = DEFAULT_LIMIT) -> list[dict]:
         if not self.supports(objtype):
-            raise WapiError(f"{objtype}: objeto no soportado en WAPI v{self.version}")
+            raise WapiError(f"{objtype}: object not supported by WAPI v{self.version}")
         p = dict(params or {})
         fields = list(fields or [])
         if fields:
@@ -228,7 +269,7 @@ class Wapi:
                 drop = [f for f in fields if f not in known]
                 if drop:
                     self.dropped_fields[objtype].update(drop)
-                    self._log(f"{objtype}: campos no soportados ignorados: {drop}")
+                    self._log(f"{objtype}: ignoring unsupported fields: {drop}")
                 fields = [f for f in fields if f in known]
             if fields:
                 p["_return_fields+"] = ",".join(fields)
@@ -238,7 +279,7 @@ class Wapi:
             msg = str(e).lower()
             if e.status == 400 and "_return_fields+" in p and (
                     "field" in msg or "unknown argument" in msg):
-                self._log(f"{objtype}: reintento sin campos extra ({e})")
+                self._log(f"{objtype}: retrying without extra fields ({e})")
                 p.pop("_return_fields+")
                 return self._paged(objtype, p, limit)
             raise WapiError(f"{objtype}: {e}", e.status)
@@ -260,8 +301,8 @@ class Wapi:
             except WapiError as e:
                 if e.status != 400 or "pag" not in str(e).lower():
                     raise
-                self._log(f"{objtype}: sin paginación ({e})")
-        # Sin paginación: _max_results negativo = truncar sin error
+                self._log(f"{objtype}: no paging ({e})")
+        # Without paging: a negative _max_results truncates instead of failing
         data = self._raw(url, dict(p, _max_results=-abs(limit)))
         if isinstance(data, dict):
             data = data.get("result", [data])
@@ -269,7 +310,7 @@ class Wapi:
 
 
 # ==========================================================================
-# Utilidades
+# Helpers
 # ==========================================================================
 
 def _first(obj: dict, *keys, default=""):
@@ -298,7 +339,7 @@ def ea_str(ea: dict | None) -> str:
 
 
 def util_pct(v) -> float | None:
-    """WAPI devuelve 'utilization' en décimas de porcentaje (425 = 42.5%)."""
+    """WAPI returns 'utilization' in tenths of a percent (425 = 42.5%)."""
     if v in (None, ""):
         return None
     try:
@@ -333,8 +374,28 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def yes(v) -> str:
+    return "yes" if v else ""
+
+
+def parse_types(value: str | None, allowed: tuple[str, ...]) -> set[str] | None:
+    """'dns,dhcp' -> {'dns','dhcp'}; None or 'all' -> None (no filter)."""
+    if not value:
+        return None
+    out = set()
+    for t in re.split(r"[,\s]+", value.strip().lower()):
+        if not t:
+            continue
+        if t == "all":
+            return None
+        if t not in allowed:
+            sys.exit(f"Invalid --type '{t}'. Use: {', '.join(allowed)} (comma-separated) or all")
+        out.add(t)
+    return out or None
+
+
 # ==========================================================================
-# Modelo de salida común a todos los comandos
+# Output model shared by every command
 # ==========================================================================
 
 @dataclass
@@ -343,14 +404,15 @@ class Section:
     columns: list[str]
     rows: list[dict]
     title: str = ""
-    headers: dict = field(default_factory=dict)   # columna -> encabezado visible
+    headers: dict = field(default_factory=dict)   # column -> visible header
 
 
 @dataclass
 class Finding:
     severity: str    # CRIT | WARN | INFO
+    type: str        # GRID | IPAM | DHCP | DNS
     check: str
-    obj: str
+    object: str
     detail: str
     view: str = ""
 
@@ -363,12 +425,12 @@ class Result:
     findings: list[Finding] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
 
-    def add(self, name, columns, rows, title=""):
-        self.sections.append(Section(name, columns, rows, title or name))
+    def add(self, name, columns, rows, title="", headers=None):
+        self.sections.append(Section(name, columns, rows, title or name, headers or {}))
 
 
 # ==========================================================================
-# Recolector: hace las consultas y nunca se detiene por un error puntual
+# Collector: runs the queries and never stops on a single failure
 # ==========================================================================
 
 class Collector:
@@ -394,7 +456,7 @@ class Collector:
             if not optional:
                 self.errors.append(str(e))
             if self.verbose:
-                print(f"[aviso] {e}", file=sys.stderr)
+                print(f"[warning] {e}", file=sys.stderr)
             return []
 
     def cached(self, key: str, fn: Callable[[], list[dict]]) -> list[dict]:
@@ -445,10 +507,9 @@ class Collector:
 
     def containers(self, v6=False):
         ot = "ipv6networkcontainer" if v6 else "networkcontainer"
-        return self.cached(ot, lambda: self.q(ot, self.netp(), fields=[
-            "network", "network_view", "comment", "extattrs", "utilization"]
-            if not v6 else ["network", "network_view", "comment", "extattrs"],
-            optional=v6))
+        f = (["network", "network_view", "comment", "extattrs"] if v6 else
+             ["network", "network_view", "comment", "extattrs", "utilization"])
+        return self.cached(ot, lambda: self.q(ot, self.netp(), fields=f, optional=v6))
 
     def networks(self, v6=False):
         ot = "ipv6network" if v6 else "network"
@@ -527,11 +588,11 @@ class Collector:
 
 
 # ==========================================================================
-# Comandos
+# Commands
 # ==========================================================================
 
 def _node_status(m: dict) -> tuple[str, list[str]]:
-    """Devuelve (estado del nodo, lista de servicios con problema)."""
+    """Return (node status, services with problems)."""
     node_states, bad = [], []
     for node in m.get("node_info", []) or []:
         for s in node.get("service_status", []) or []:
@@ -554,29 +615,29 @@ def _member_rows(c: Collector) -> list[dict]:
     for m in c.members():
         hn = m.get("host_name", "")
         node, bad = _node_status(m)
-        hw = ", ".join(filter(None, {(n.get("hwmodel") or n.get("hwtype") or "")
-                                     for n in m.get("node_info", []) or []}))
+        hw = ", ".join(sorted(filter(None, {(n.get("hwmodel") or n.get("hwtype") or "")
+                                            for n in m.get("node_info", []) or []})))
         rows.append({
             "host_name": hn,
             "ipv4": (m.get("vip_setting") or {}).get("address", ""),
             "ipv6": (m.get("ipv6_setting") or {}).get("virtual_ip", ""),
-            "rol": "Grid Master" if m.get("upgrade_group") == "Grid Master" else (
+            "role": "Grid Master" if m.get("upgrade_group") == "Grid Master" else (
                 "GM candidate" if m.get("master_candidate") else "member"),
-            "plataforma": m.get("platform", ""),
+            "platform": m.get("platform", ""),
             "hardware": hw,
-            "ha": "sí" if m.get("enable_ha") else "no",
+            "ha": "yes" if m.get("enable_ha") else "no",
             "nios": versions.get(hn, ""),
             "dns": {True: "on", False: "off"}.get(dns_on.get(hn), "?"),
             "dhcp": {True: "on", False: "off"}.get(dhcp_on.get(hn), "?"),
-            "estado": node,
-            "alertas": ", ".join(bad),
+            "status": node,
+            "alerts": ", ".join(bad),
             "comment": m.get("comment", ""),
         })
     return rows
 
 
-MEMBER_COLS = ["host_name", "ipv4", "rol", "plataforma", "hardware", "ha", "nios",
-               "dns", "dhcp", "estado", "alertas"]
+MEMBER_COLS = ["host_name", "ipv4", "role", "platform", "hardware", "ha", "nios",
+               "dns", "dhcp", "status", "alerts"]
 
 
 def cmd_info(c: Collector, args) -> Result:
@@ -587,27 +648,27 @@ def cmd_info(c: Collector, args) -> Result:
         "wapi_version": c.w.version,
         "wapi_supported_versions": c.w.supported_versions,
     }
-    r.add("members", MEMBER_COLS, _member_rows(c), "Miembros del Grid")
+    r.add("members", MEMBER_COLS, _member_rows(c), "Grid members")
     return r
 
 
 def _net_row(n: dict, kind: str) -> dict:
     return {
-        "tipo": kind,
+        "kind": kind,
         "network": n.get("network", ""),
         "network_view": n.get("network_view", ""),
         "util_%": util_pct(n.get("utilization")),
         "dhcp_util_%": util_pct(n.get("dhcp_utilization")),
         "hosts": n.get("total_hosts", ""),
         "dhcp_members": members_str(n.get("members")),
-        "disable": "sí" if n.get("disable") else "",
+        "disabled": yes(n.get("disable")),
         "comment": n.get("comment", ""),
         "extattrs": ea_str(n.get("extattrs")),
     }
 
 
-NET_COLS = ["tipo", "network", "network_view", "util_%", "dhcp_util_%", "dhcp_members",
-            "disable", "comment", "extattrs"]
+NET_COLS = ["kind", "network", "network_view", "util_%", "dhcp_util_%", "dhcp_members",
+            "disabled", "comment", "extattrs"]
 
 
 def _range_row(rg: dict) -> dict:
@@ -617,20 +678,20 @@ def _range_row(rg: dict) -> dict:
               "MS_SERVER": member_name(rg.get("ms_server")),
               "MS_FAILOVER": rg.get("failover_association", "")}.get(srv, "")
     return {
-        "rango": f"{rg.get('start_addr', '')} - {rg.get('end_addr', '')}",
+        "range": f"{rg.get('start_addr', '')} - {rg.get('end_addr', '')}",
         "network": rg.get("network", ""),
         "network_view": rg.get("network_view", ""),
         "name": rg.get("name", ""),
-        "servidor": f"{srv}: {target}" if target else (srv or ""),
+        "server": f"{srv}: {target}" if target else (srv or ""),
         "util_%": util_pct(rg.get("dhcp_utilization")),
-        "estado_util": rg.get("dhcp_utilization_status", ""),
-        "disable": "sí" if rg.get("disable") else "",
+        "util_status": rg.get("dhcp_utilization_status", ""),
+        "disabled": yes(rg.get("disable")),
         "comment": rg.get("comment", ""),
     }
 
 
-RANGE_COLS = ["rango", "network", "network_view", "name", "servidor", "util_%",
-              "disable", "comment"]
+RANGE_COLS = ["range", "network", "network_view", "name", "server", "util_%",
+              "disabled", "comment"]
 
 
 # ---------------- structure ----------------
@@ -643,7 +704,7 @@ def _ipnet(s: str):
 
 
 def build_ip_tree(containers: list[dict], networks: list[dict], ranges: list[dict]):
-    """Anida contenedores/redes por CIDR. Devuelve (raíces, hijos, rangos_por_red)."""
+    """Nest containers/networks by CIDR. Returns (nodes, roots, children, ranges_by_net)."""
     nodes: dict[str, dict] = {}
     for kind, items in (("container", containers), ("network", networks)):
         for o in items:
@@ -662,7 +723,9 @@ def build_ip_tree(containers: list[dict], networks: list[dict], ranges: list[dic
                 parent = sup
                 break
         (children[parent] if parent else roots).append(key)
-    sk = lambda k: (nodes[k]["net"].version, nodes[k]["net"])
+
+    def sk(k):
+        return (nodes[k]["net"].version, nodes[k]["net"])
     roots.sort(key=sk)
     for k in children:
         children[k].sort(key=sk)
@@ -681,23 +744,21 @@ def cmd_structure(c: Collector, args) -> Result:
     r = Result("structure")
     t = r.tree
     g = c.grid()
-    gname = (g[0].get("name") if g else "") or c.w.base.split("/wapi")[0]
+    gname = (g[0].get("name") if g else "") or c.w.url
     t.append(f"Grid: {gname}   (WAPI v{c.w.version})")
 
-    # Miembros
     mrows = _member_rows(c)
-    t.append(f"├── Miembros ({len(mrows)})")
+    t.append(f"├── Members ({len(mrows)})")
     for i, m in enumerate(mrows):
         last = i == len(mrows) - 1
         svc = [s for s in ("dns", "dhcp") if m[s] == "on"]
         t.append(f"│   {'└──' if last else '├──'} {m['host_name']} {m['ipv4']} "
-                 f"({m['rol']}, {m['plataforma'] or '?'}"
-                 f"{', HA' if m['ha'] == 'sí' else ''}) "
-                 f"servicios: {','.join(svc) or '-'}  estado: {m['estado']}"
-                 + (f"  ⚠ {m['alertas']}" if m['alertas'] else ""))
-    r.add("members", MEMBER_COLS, mrows, "Miembros")
+                 f"({m['role']}, {m['platform'] or '?'}"
+                 f"{', HA' if m['ha'] == 'yes' else ''}) "
+                 f"services: {','.join(svc) or '-'}  status: {m['status']}"
+                 + (f"  ⚠ {m['alerts']}" if m['alerts'] else ""))
+    r.add("members", MEMBER_COLS, mrows, "Members")
 
-    # IPAM
     nviews = c.network_views()
     if c.network_view:
         nviews = [v for v in nviews if v.get("name") == c.network_view] or \
@@ -705,8 +766,8 @@ def cmd_structure(c: Collector, args) -> Result:
     conts = c.containers() + c.containers(v6=True)
     nets = c.networks() + c.networks(v6=True)
     rngs = c.ranges() + c.ranges(v6=True)
-    t.append(f"├── IPAM / DHCP: {len(nviews)} network view(s), {len(conts)} contenedores, "
-             f"{len(nets)} redes, {len(rngs)} rangos")
+    t.append(f"├── IPAM / DHCP: {len(nviews)} network view(s), {len(conts)} containers, "
+             f"{len(nets)} networks, {len(rngs)} ranges")
     max_depth = args.depth
     for vi, nv in enumerate(nviews):
         vname = nv.get("name", "")
@@ -715,7 +776,7 @@ def cmd_structure(c: Collector, args) -> Result:
         dnsv = nv.get("associated_dns_views") or []
         t.append(f"│   {'└──' if vlast else '├──'} Network view: {vname}"
                  f"{' (default)' if nv.get('is_default') else ''}"
-                 + (f"  vistas DNS: {', '.join(dnsv)}" if dnsv else ""))
+                 + (f"  DNS views: {', '.join(dnsv)}" if dnsv else ""))
         vc = [x for x in conts if x.get("network_view", vname) == vname]
         vn = [x for x in nets if x.get("network_view", vname) == vname]
         vr = [x for x in rngs if x.get("network_view", vname) == vname]
@@ -729,7 +790,7 @@ def cmd_structure(c: Collector, args) -> Result:
                 kids = children.get(k, [])
                 label = "[C]" if nd["kind"] == "container" else "[N]"
                 cm = f"  # {o['comment']}" if o.get("comment") else ""
-                dis = " (deshabilitada)" if o.get("disable") else ""
+                dis = " (disabled)" if o.get("disable") else ""
                 extra = ""
                 if nd["kind"] == "network" and o.get("members"):
                     extra = f"  dhcp: {members_str(o.get('members'))}"
@@ -738,63 +799,62 @@ def cmd_structure(c: Collector, args) -> Result:
                 np_ = prefix + ("    " if last else "│   ")
                 if max_depth and depth + 1 >= max_depth:
                     if kids:
-                        t.append(f"{np_}└── … {len(kids)} objeto(s) más")
+                        t.append(f"{np_}└── … {len(kids)} more object(s)")
                     continue
                 if nd["kind"] == "network" and not args.no_ranges:
                     rl = by_net.get(k, [])
                     for j, rg in enumerate(rl):
                         rr = _range_row(rg)
                         rlast = j == len(rl) - 1 and not kids
-                        t.append(f"{np_}{'└──' if rlast else '├──'} [R] {rr['rango']}"
-                                 f"{' [' + str(rr['util_%']) + '%]' if rr['util_%'] is not None else ''}"
-                                 f"  {rr['servidor']}{' (deshabilitado)' if rr['disable'] else ''}")
+                        ut = f" [{rr['util_%']}%]" if rr['util_%'] is not None else ""
+                        t.append(f"{np_}{'└──' if rlast else '├──'} [R] {rr['range']}{ut}"
+                                 f"  {rr['server']}{' (disabled)' if rr['disabled'] else ''}")
                 walk(kids, np_, depth + 1)
 
         walk(roots, pv, 0)
 
     r.add("networks", NET_COLS,
           [_net_row(x, "container") for x in conts] + [_net_row(x, "network") for x in nets],
-          "Contenedores y redes")
-    r.add("ranges", RANGE_COLS, [_range_row(x) for x in rngs], "Rangos DHCP")
+          "Containers and networks")
+    r.add("ranges", RANGE_COLS, [_range_row(x) for x in rngs], "DHCP ranges")
 
-    # DNS
     views = c.dns_views()
     if c.view:
         views = [v for v in views if v.get("name") == c.view] or [{"name": c.view}]
     zones = _all_zones(c)
-    t.append(f"└── DNS: {len(views)} vista(s), {len(zones)} zonas")
+    t.append(f"└── DNS: {len(views)} view(s), {len(zones)} zones")
     by_view: dict[str, list[dict]] = defaultdict(list)
     for z in zones:
         by_view[z["view"]].append(z)
     for vi, v in enumerate(views):
         vname = v.get("name", "")
         vlast = vi == len(views) - 1
-        zl = sorted(by_view.get(vname, []), key=lambda z: (z["tipo"], z["fqdn"]))
-        t.append(f"    {'└──' if vlast else '├──'} Vista DNS: {vname}"
+        zl = sorted(by_view.get(vname, []), key=lambda z: (z["zone_type"], z["fqdn"]))
+        t.append(f"    {'└──' if vlast else '├──'} DNS view: {vname}"
                  f"{' (default)' if v.get('is_default') else ''}"
-                 f"  network view: {v.get('network_view', '')}  zonas: {len(zl)}")
+                 f"  network view: {v.get('network_view', '')}  zones: {len(zl)}")
         pz = "    " + ("    " if vlast else "│   ")
-        cnt = Counter(z["tipo"] for z in zl)
-        for ti, (tipo, n) in enumerate(sorted(cnt.items())):
-            tz = [z for z in zl if z["tipo"] == tipo]
+        cnt = Counter(z["zone_type"] for z in zl)
+        for ti, (ztype, n) in enumerate(sorted(cnt.items())):
+            tz = [z for z in zl if z["zone_type"] == ztype]
             tlast = ti == len(cnt) - 1
-            t.append(f"{pz}{'└──' if tlast else '├──'} {tipo} ({n})")
+            t.append(f"{pz}{'└──' if tlast else '├──'} {ztype} ({n})")
             pp = pz + ("    " if tlast else "│   ")
             show = tz if not args.max_zones else tz[:args.max_zones]
             for zi, z in enumerate(show):
                 zlast = zi == len(show) - 1 and len(show) == len(tz)
-                t.append(f"{pp}{'└──' if zlast else '├──'} {z['fqdn']}  {z['servidores']}"
-                         f"{' (deshabilitada)' if z['disable'] else ''}")
+                t.append(f"{pp}{'└──' if zlast else '├──'} {z['fqdn']}  {z['servers']}"
+                         f"{' (disabled)' if z['disabled'] else ''}")
             if len(show) < len(tz):
-                t.append(f"{pp}└── … {len(tz) - len(show)} zona(s) más")
-    r.add("dns_views", ["name", "network_view", "is_default", "disable", "comment"],
+                t.append(f"{pp}└── … {len(tz) - len(show)} more zone(s)")
+    r.add("dns_views", ["name", "network_view", "is_default", "disabled", "comment"],
           [{"name": v.get("name", ""), "network_view": v.get("network_view", ""),
-            "is_default": v.get("is_default", ""), "disable": v.get("disable", ""),
-            "comment": v.get("comment", "")} for v in views], "Vistas DNS")
-    r.add("zones", ZONE_COLS, zones, "Zonas DNS")
-    r.summary = {"miembros": len(mrows), "network_views": len(nviews),
-                 "contenedores": len(conts), "redes": len(nets), "rangos": len(rngs),
-                 "vistas_dns": len(views), "zonas": len(zones)}
+            "is_default": yes(v.get("is_default")), "disabled": yes(v.get("disable")),
+            "comment": v.get("comment", "")} for v in views], "DNS views")
+    r.add("zones", ZONE_COLS, _strip_raw(zones), "DNS zones")
+    r.summary = {"members": len(mrows), "network_views": len(nviews),
+                 "containers": len(conts), "networks": len(nets), "ranges": len(rngs),
+                 "dns_views": len(views), "zones": len(zones)}
     return r
 
 
@@ -813,20 +873,23 @@ def cmd_ipam(c: Collector, args) -> Result:
     if args.filter:
         rx = re.compile(args.filter, re.I)
         rows = [x for x in rows if any(rx.search(str(v)) for v in x.values())]
-    rows.sort(key=lambda x: (x["network_view"], _ipnet(x["network"]).version
-                             if _ipnet(x["network"]) else 9,
-                             _ipnet(x["network"]) or ipaddress.ip_network("0.0.0.0/0")))
-    r.add("networks", NET_COLS, rows, "Contenedores y redes")
-    nv = [{"name": v.get("name", ""), "is_default": v.get("is_default", ""),
+
+    def sk(x):
+        n = _ipnet(x["network"])
+        return (x["network_view"], n.version if n else 9,
+                n or ipaddress.ip_network("0.0.0.0/0"))
+    rows.sort(key=sk)
+    r.add("networks", NET_COLS, rows, "Containers and networks")
+    nv = [{"name": v.get("name", ""), "is_default": yes(v.get("is_default")),
            "dns_views": ", ".join(v.get("associated_dns_views") or []),
            "comment": v.get("comment", ""), "extattrs": ea_str(v.get("extattrs"))}
           for v in c.network_views()
           if not c.network_view or v.get("name") == c.network_view]
     r.add("network_views", ["name", "is_default", "dns_views", "comment", "extattrs"], nv,
           "Network views")
-    r.summary = {"network_views": len(nv), "objetos": len(rows),
-                 "redes": sum(1 for x in rows if x["tipo"].startswith("network")),
-                 "contenedores": sum(1 for x in rows if x["tipo"].startswith("container"))}
+    r.summary = {"network_views": len(nv), "objects": len(rows),
+                 "networks": sum(1 for x in rows if x["kind"].startswith("network")),
+                 "containers": sum(1 for x in rows if x["kind"].startswith("container"))}
     return r
 
 
@@ -834,13 +897,13 @@ def cmd_ipam(c: Collector, args) -> Result:
 
 def cmd_dhcp(c: Collector, args) -> Result:
     r = Result("dhcp")
-    mrows = [m for m in _member_rows(c)]
-    r.add("dhcp_members", ["host_name", "ipv4", "dhcp", "estado", "alertas"],
-          mrows, "Miembros y servicio DHCP")
+    mrows = _member_rows(c)
+    r.add("dhcp_members", ["host_name", "ipv4", "dhcp", "status", "alerts"],
+          mrows, "Members and DHCP service")
     rngs = [_range_row(x) for x in c.ranges() + c.ranges(v6=True)]
     if args.min_util is not None:
         rngs = [x for x in rngs if (x["util_%"] or 0) >= args.min_util]
-    r.add("ranges", RANGE_COLS, rngs, "Rangos DHCP")
+    r.add("ranges", RANGE_COLS, rngs, "DHCP ranges")
     fo = [{"name": f.get("name", ""),
            "primary": member_name(f.get("primary")) or f.get("primary", ""),
            "secondary": member_name(f.get("secondary")) or f.get("secondary", ""),
@@ -848,7 +911,7 @@ def cmd_dhcp(c: Collector, args) -> Result:
            "mrd": f.get("max_response_delay", ""),
            "comment": f.get("comment", "")} for f in c.failovers()]
     r.add("failover", ["name", "primary", "secondary", "split", "mrd", "comment"], fo,
-          "Asociaciones de failover")
+          "Failover associations")
     sn = [{"name": s.get("name", ""), "network_view": s.get("network_view", ""),
            "networks": ", ".join(n.get("_ref", "").split(":")[-1].split("/")[0]
                                  if isinstance(n, dict) else str(n)
@@ -858,42 +921,42 @@ def cmd_dhcp(c: Collector, args) -> Result:
           "Shared networks")
     dhcp_nets = [_net_row(n, "network") for n in c.networks() if n.get("members")]
     r.add("dhcp_networks", ["network", "network_view", "dhcp_util_%", "dhcp_members",
-                            "comment"], dhcp_nets, "Redes con servidor DHCP asignado")
+                            "comment"], dhcp_nets, "Networks with a DHCP server")
     fx = c.fixed_addresses()
     per_net = Counter((f.get("network_view", ""), f.get("network", "")) for f in fx)
     r.add("fixed_by_network", ["network_view", "network", "fixed_addresses"],
           [{"network_view": k[0], "network": k[1], "fixed_addresses": v}
-           for k, v in sorted(per_net.items())], "Fixed addresses por red")
+           for k, v in sorted(per_net.items())], "Fixed addresses per network")
     if args.fixed:
         r.add("fixed_addresses", ["ipv4addr", "mac", "name", "network", "network_view",
-                                  "disable", "comment"],
+                                  "disabled", "comment"],
               [{"ipv4addr": f.get("ipv4addr", ""), "mac": f.get("mac", ""),
                 "name": f.get("name", ""), "network": f.get("network", ""),
                 "network_view": f.get("network_view", ""),
-                "disable": "sí" if f.get("disable") else "",
+                "disabled": yes(f.get("disable")),
                 "comment": f.get("comment", "")} for f in fx], "Fixed addresses")
     if args.leases:
         leases = c.q("lease", c.netp(), fields=["address", "binding_state", "network",
                                                  "network_view", "client_hostname",
                                                  "hardware", "ends"],
                      limit=args.lease_limit)
-        cnt = Counter((l.get("network_view", ""), l.get("network", ""),
-                       l.get("binding_state", "")) for l in leases)
+        cnt = Counter((x.get("network_view", ""), x.get("network", ""),
+                       x.get("binding_state", "")) for x in leases)
         r.add("lease_summary", ["network_view", "network", "binding_state", "leases"],
               [{"network_view": k[0], "network": k[1], "binding_state": k[2], "leases": v}
-               for k, v in sorted(cnt.items())], "Resumen de leases")
+               for k, v in sorted(cnt.items())], "Lease summary")
         if len(leases) >= args.lease_limit:
-            print(f"[aviso] Se alcanzó el límite de {args.lease_limit} leases; "
-                  "usa --lease-limit para ampliarlo.", file=sys.stderr)
-    r.summary = {"rangos": len(rngs), "failover": len(fo), "shared_networks": len(sn),
-                 "redes_dhcp": len(dhcp_nets), "fixed_addresses": len(fx),
-                 "miembros_dhcp_on": sum(1 for m in mrows if m["dhcp"] == "on")}
+            print(f"[warning] Reached the limit of {args.lease_limit} leases; "
+                  "raise it with --lease-limit.", file=sys.stderr)
+    r.summary = {"ranges": len(rngs), "failover": len(fo), "shared_networks": len(sn),
+                 "dhcp_networks": len(dhcp_nets), "fixed_addresses": len(fx),
+                 "members_dhcp_on": sum(1 for m in mrows if m["dhcp"] == "on")}
     return r
 
 
 # ---------------- dns ----------------
 
-ZONE_COLS = ["tipo", "fqdn", "view", "formato", "servidores", "ns_group", "disable",
+ZONE_COLS = ["zone_type", "fqdn", "view", "format", "servers", "ns_group", "disabled",
              "comment"]
 
 
@@ -914,33 +977,24 @@ def _all_zones(c: Collector) -> list[dict]:
             parts.append(f"NS group: {z['ns_group']}")
         return "  ".join(parts)
 
+    def row(ztype, z, fmt="", servers="", nsg=""):
+        return {"zone_type": ztype, "fqdn": z.get("fqdn", ""), "view": z.get("view", ""),
+                "format": fmt, "servers": servers, "ns_group": nsg,
+                "disabled": yes(z.get("disable")), "comment": z.get("comment", ""),
+                "_raw": z}
+
     for z in c.zones_auth():
-        out.append({"tipo": "authoritative", "fqdn": z.get("fqdn", ""),
-                    "view": z.get("view", ""), "formato": z.get("zone_format", ""),
-                    "servidores": srv(z), "ns_group": z.get("ns_group", "") or "",
-                    "disable": "sí" if z.get("disable") else "",
-                    "comment": z.get("comment", ""), "_raw": z})
+        out.append(row("authoritative", z, z.get("zone_format", ""), srv(z),
+                       z.get("ns_group", "") or ""))
     for z in c.zones_forward():
         fw = members_str(z.get("forward_to"))
-        out.append({"tipo": "forward", "fqdn": z.get("fqdn", ""),
-                    "view": z.get("view", ""), "formato": "",
-                    "servidores": f"→ {fw}" + (f"  via {members_str(z.get('forwarding_servers'))}"
-                                               if z.get("forwarding_servers") else ""),
-                    "ns_group": z.get("ns_group", "") or "",
-                    "disable": "sí" if z.get("disable") else "",
-                    "comment": z.get("comment", ""), "_raw": z})
+        via = (f"  via {members_str(z.get('forwarding_servers'))}"
+               if z.get("forwarding_servers") else "")
+        out.append(row("forward", z, servers=f"→ {fw}{via}", nsg=z.get("ns_group", "") or ""))
     for z in c.zones_delegated():
-        out.append({"tipo": "delegated", "fqdn": z.get("fqdn", ""),
-                    "view": z.get("view", ""), "formato": "",
-                    "servidores": "→ " + members_str(z.get("delegate_to")),
-                    "ns_group": "", "disable": "sí" if z.get("disable") else "",
-                    "comment": z.get("comment", ""), "_raw": z})
+        out.append(row("delegated", z, servers="→ " + members_str(z.get("delegate_to"))))
     for z in c.zones_stub():
-        out.append({"tipo": "stub", "fqdn": z.get("fqdn", ""),
-                    "view": z.get("view", ""), "formato": "",
-                    "servidores": "desde " + members_str(z.get("stub_from")),
-                    "ns_group": "", "disable": "sí" if z.get("disable") else "",
-                    "comment": z.get("comment", ""), "_raw": z})
+        out.append(row("stub", z, servers="from " + members_str(z.get("stub_from"))))
     return out
 
 
@@ -951,55 +1005,75 @@ def _strip_raw(rows):
 def cmd_dns(c: Collector, args) -> Result:
     r = Result("dns")
     views = [{"name": v.get("name", ""), "network_view": v.get("network_view", ""),
-              "is_default": v.get("is_default", ""), "recursion": v.get("recursion", ""),
-              "disable": "sí" if v.get("disable") else "",
+              "is_default": yes(v.get("is_default")), "recursion": yes(v.get("recursion")),
+              "disabled": yes(v.get("disable")),
               "match_clients": len(v.get("match_clients") or []),
               "comment": v.get("comment", "")} for v in c.dns_views()
              if not c.view or v.get("name") == c.view]
-    r.add("dns_views", ["name", "network_view", "is_default", "recursion", "disable",
-                        "match_clients", "comment"], views, "Vistas DNS")
+    r.add("dns_views", ["name", "network_view", "is_default", "recursion", "disabled",
+                        "match_clients", "comment"], views, "DNS views")
     zones = _all_zones(c)
     if args.filter:
         rx = re.compile(args.filter, re.I)
         zones = [z for z in zones if rx.search(z["fqdn"])]
     if args.count_records:
         for z in zones:
-            if z["tipo"] == "authoritative":
-                z["registros"] = len(c.zone_records(z["fqdn"], z["view"]))
-    cols = ZONE_COLS + (["registros"] if args.count_records else [])
-    r.add("zones", cols, _strip_raw(zones), "Zonas DNS")
+            if z["zone_type"] == "authoritative":
+                z["records"] = len(c.zone_records(z["fqdn"], z["view"]))
+    cols = ZONE_COLS + (["records"] if args.count_records else [])
+    r.add("zones", cols, _strip_raw(zones), "DNS zones")
     nsg = [{"name": n.get("name", ""),
-            "primarios": members_str(n.get("grid_primary")) or
+            "primaries": members_str(n.get("grid_primary")) or
             members_str(n.get("external_primaries")),
-            "secundarios": ", ".join(filter(None, [members_str(n.get("grid_secondaries")),
+            "secondaries": ", ".join(filter(None, [members_str(n.get("grid_secondaries")),
                                                    members_str(n.get("external_secondaries"))])),
             "comment": n.get("comment", "")} for n in c.ns_groups()]
-    r.add("ns_groups", ["name", "primarios", "secundarios", "comment"], nsg, "NS groups")
+    r.add("ns_groups", ["name", "primaries", "secondaries", "comment"], nsg, "NS groups")
     if args.zone:
         recs = c.zone_records(args.zone, args.view)
         r.add("records", ["name", "type", "address", "ttl", "view", "disabled", "comment"],
               [{"name": x.get("name", ""), "type": x.get("type", ""),
                 "address": x.get("address", ""), "ttl": x.get("ttl", ""),
-                "view": x.get("view", ""), "disabled": "sí" if x.get("disabled") else "",
+                "view": x.get("view", ""), "disabled": yes(x.get("disabled")),
                 "comment": x.get("comment", "")} for x in recs],
-              f"Registros de {args.zone}")
-    r.summary = {"vistas": len(views), "zonas": len(zones),
-                 **{f"zonas_{k}": v for k, v in Counter(z["tipo"] for z in zones).items()},
+              f"Records in {args.zone}")
+    r.summary = {"views": len(views), "zones": len(zones),
+                 **{f"zones_{k}": v for k, v in Counter(z["zone_type"] for z in zones).items()},
                  "ns_groups": len(nsg)}
     return r
 
 
-# ---------------- search (heredado de ib_search.py) ----------------
+# ---------------- search ----------------
+
+# Section (DNS / IPAM / DHCP) each WAPI object belongs to
+OBJ_SECTION = {
+    "ipv4address": "IPAM", "ipv6address": "IPAM", "network": "IPAM", "ipv6network": "IPAM",
+    "networkcontainer": "IPAM", "ipv6networkcontainer": "IPAM", "networkview": "IPAM",
+    "fixedaddress": "DHCP", "ipv6fixedaddress": "DHCP", "lease": "DHCP", "range": "DHCP",
+    "ipv6range": "DHCP", "macfilteraddress": "DHCP", "sharednetwork": "DHCP",
+    "reservation": "DHCP", "dhcpfailover": "DHCP",
+}
+
+
+def section_of(objtype: str) -> str:
+    if objtype in OBJ_SECTION:
+        return OBJ_SECTION[objtype]
+    if objtype.startswith(("record:", "zone_", "view", "nsgroup", "allrecords")):
+        return "DNS"
+    return "GRID"
+
 
 @dataclass
 class Hit:
-    category: str
+    section: str     # DNS | IPAM | DHCP | GRID
     objtype: str
     name: str
     value: str
     view: str = ""
     details: dict = field(default_factory=dict)
     ref: str = ""
+    query: str = ""
+    via_global: bool = False
 
 
 def _ips_of_host(obj: dict) -> list[str]:
@@ -1008,38 +1082,138 @@ def _ips_of_host(obj: dict) -> list[str]:
     return ips
 
 
+def normalize_mac(text: str) -> str | None:
+    """Accepts aa:bb:cc:dd:ee:ff, AA-BB-CC-DD-EE-FF, aabb.ccdd.eeff (Cisco),
+    aabbccddeeff and a:b:c:d:e:f. Returns 'aa:bb:cc:dd:ee:ff'."""
+    t = text.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{1,2}([:-][0-9a-f]{1,2}){5}", t):
+        return ":".join(x.zfill(2) for x in re.split(r"[:-]", t))
+    if re.fullmatch(r"[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}", t) or \
+            re.fullmatch(r"[0-9a-f]{12}", t):
+        h = t.replace(".", "")
+        return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+    return None
+
+
+def mac_prefix_regex(text: str) -> str | None:
+    """Partial MAC of 3-5 octets with ':' or '-' (e.g. an OUI) -> regex '^00:50:56'."""
+    t = text.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{2}([:-][0-9a-f]{2}){2,4}[:-]?", t):
+        return "^" + t.replace("-", ":").rstrip(":")
+    return None
+
+
+def classify(q: str, regex: bool = False) -> str:
+    if not regex and normalize_mac(q):
+        return "mac"
+    if not regex and mac_prefix_regex(q):
+        return "mac_prefix"
+    try:
+        ipaddress.ip_address(q)
+        return "ip"
+    except ValueError:
+        return "fqdn" if "." in q and not regex else "text"
+
+
+SKIP_HOSTFILE = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+                 "broadcasthost", "ip6-allnodes", "ip6-allrouters", "ip6-localnet",
+                 "ip6-mcastprefix"}
+
+
+def read_hostfile(path: str) -> list[str]:
+    """One entry per line (FQDN, IP, MAC or text); '#' starts a comment. Lines with
+    several tokens (e.g. /etc/hosts: '10.0.0.5 web01 web01.example.com') add each
+    token. Loopback/multicast addresses and localhost names are skipped."""
+    if path == "-":
+        lines = sys.stdin.read().splitlines()
+    else:
+        with open(path, encoding="utf-8-sig") as fh:
+            lines = fh.read().splitlines()
+    entries: list[str] = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        for tok in re.split(r"[\s,;]+", line):
+            if not tok or tok.lower() in SKIP_HOSTFILE:
+                continue
+            try:
+                ip = ipaddress.ip_address(tok)
+                if ip.is_loopback or ip.is_multicast or ip.is_unspecified:
+                    continue
+            except ValueError:
+                pass
+            entries.append(tok)
+    return list(dict.fromkeys(entries))
+
+
 class Searcher:
-    def __init__(self, c: Collector):
+    def __init__(self, c: Collector, types: set[str] | None = None):
         self.c = c
+        self.types = types                # None = every section
         self.hits: list[Hit] = []
         self._seen: set[str] = set()
+        self.query = ""
         self.query_norm = ""
 
+    def _allowed(self, objtype: str) -> bool:
+        return self.types is None or objtype == "search" or \
+            section_of(objtype).lower() in self.types
+
     def _q(self, objtype, params, fields=None):
+        if not self._allowed(objtype):
+            return []
         return self.c.q(objtype, params, fields, limit=1000)
 
     def _add(self, h: Hit):
-        key = h.ref or f"{h.objtype}|{h.name}|{h.value}|{h.view}"
-        sig = f"{h.objtype}|{h.name}|{h.value}|{h.view}"  # mismo objeto vía 'search'
-        if key not in self._seen and sig not in self._seen:
-            self._seen.update((key, sig))
-            self.hits.append(h)
+        if self.types is not None and h.section.lower() not in self.types:
+            return
+        h.query = self.query
+        key = f"{self.query}|{h.ref}"
+        sig = f"{self.query}|{h.objtype}|{h.name}|{h.value}|{h.view}"
+        if (h.ref and key in self._seen) or sig in self._seen:
+            return
+        self._seen.update((key, sig) if h.ref else (sig,))
+        self.hits.append(h)
+
+    def _hit(self, objtype, o, name, value, view=None):
+        self._add(Hit(section_of(objtype), objtype, name, value,
+                      o.get("view", "") if view is None else view, _clean(o),
+                      o.get("_ref", "")))
 
     def _dns(self, objtype, o, value):
-        self._add(Hit("DNS", objtype, o.get("name", ""), value, o.get("view", ""),
-                      _clean(o), o.get("_ref", "")))
+        self._hit(objtype, o, o.get("name", ""), value)
 
+    def _lease_hit(self, o):
+        self._hit("lease", o, o.get("client_hostname", ""),
+                  f"{o.get('address', '')} mac={o.get('hardware', '')} "
+                  f"{o.get('binding_state', '')}".strip(), o.get("network_view", ""))
+
+    def _fixed_hit(self, o):
+        self._hit("fixedaddress", o, o.get("name", ""),
+                  f"{o.get('ipv4addr', '')} mac={o.get('mac', '')}", o.get("network_view", ""))
+
+    def _ipam_hit(self, o, objtype):
+        types = ",".join(o.get("types", []))
+        value = f"{o.get('status', '')} [{types}]" if types else o.get("status", "")
+        if o.get("is_conflict"):
+            value += " CONFLICT"
+        self._hit(objtype, o, ", ".join(o.get("names", [])) or o.get("ip_address", ""),
+                  f"{o.get('ip_address', '')} {value}".strip(), o.get("network_view", ""))
+
+    # ---- by name ----
     def by_fqdn(self, fqdn: str) -> set[str]:
         fqdn = fqdn.rstrip(".").lower()
         d = self.c.dnsp
         ips: set[str] = set()
         for o in self._q("record:a", d({"name": fqdn})):
-            ips.add(o.get("ipv4addr", "")); self._dns("record:a", o, o.get("ipv4addr", ""))
+            ips.add(o.get("ipv4addr", ""))
+            self._dns("record:a", o, o.get("ipv4addr", ""))
         for o in self._q("record:aaaa", d({"name": fqdn})):
-            ips.add(o.get("ipv6addr", "")); self._dns("record:aaaa", o, o.get("ipv6addr", ""))
-        for o in self._q("record:host", d({"name": fqdn}), ["aliases", "configure_for_dns",
-                                                             "comment"]):
-            hips = _ips_of_host(o); ips.update(hips)
+            ips.add(o.get("ipv6addr", ""))
+            self._dns("record:aaaa", o, o.get("ipv6addr", ""))
+        for o in self._q("record:host", d({"name": fqdn}),
+                         ["aliases", "configure_for_dns", "comment"]):
+            hips = _ips_of_host(o)
+            ips.update(hips)
             self._dns("record:host", o, ", ".join(hips))
         for key in ("name", "canonical"):
             for o in self._q("record:cname", d({key: fqdn})):
@@ -1055,15 +1229,15 @@ class Searcher:
         for o in self._q("record:srv", d({"target": fqdn})):
             self._dns("record:srv", o, f"{o.get('target')}:{o.get('port')}")
         for o in self._q("zone_auth", d({"fqdn": fqdn})):
-            self._add(Hit("DNS", "zone_auth", o.get("fqdn", ""), "zona autoritativa",
-                          o.get("view", ""), _clean(o), o.get("_ref", "")))
+            self._hit("zone_auth", o, o.get("fqdn", ""), "authoritative zone")
         short = re.escape(fqdn.split(".")[0])
         for o in self._q("lease", self.c.netp({"client_hostname~": f"^{short}"}),
                          ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
-            self._add(self._lease_hit(o))
+            self._lease_hit(o)
         ips.discard("")
         return ips
 
+    # ---- by IP ----
     def by_ip(self, ip: str):
         d, n = self.c.dnsp, self.c.netp
         if ipaddress.ip_address(ip).version == 4:
@@ -1071,7 +1245,7 @@ class Searcher:
                              ["names", "status", "types", "usage", "mac_address",
                               "lease_state", "network", "is_conflict", "conflict_types",
                               "extattrs"]):
-                self._add(self._ipam_hit(o, "ipv4address"))
+                self._ipam_hit(o, "ipv4address")
             for o in self._q("record:a", d({"ipv4addr": ip})):
                 self._dns("record:a", o, o.get("ipv4addr", ""))
             for o in self._q("record:host", d({"ipv4addr": ip})):
@@ -1079,20 +1253,18 @@ class Searcher:
             for o in self._q("record:ptr", d({"ipv4addr": ip})):
                 self._dns("record:ptr", o, f"{ip} -> {o.get('ptrdname', '')}")
             for o in self._q("fixedaddress", n({"ipv4addr": ip}), ["name", "comment"]):
-                self._add(Hit("DHCP", "fixedaddress", o.get("name", ""),
-                              f"{o.get('ipv4addr')} mac={o.get('mac', '')}",
-                              o.get("network_view", ""), _clean(o), o.get("_ref", "")))
+                self._fixed_hit(o)
             for o in self._q("lease", n({"address": ip}),
                              ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
-                self._add(self._lease_hit(o))
+                self._lease_hit(o)
             for o in self._q("network", n({"contains_address": ip}), ["comment", "extattrs"]):
-                self._add(Hit("IPAM", "network", o.get("network", ""), o.get("comment", ""),
-                              o.get("network_view", ""), _clean(o), o.get("_ref", "")))
+                self._hit("network", o, o.get("network", ""), o.get("comment", ""),
+                          o.get("network_view", ""))
         else:
             for o in self._q("ipv6address", n({"ip_address": ip}),
                              ["names", "status", "types", "usage", "duid", "network",
                               "is_conflict"]):
-                self._add(self._ipam_hit(o, "ipv6address"))
+                self._ipam_hit(o, "ipv6address")
             for o in self._q("record:aaaa", d({"ipv6addr": ip})):
                 self._dns("record:aaaa", o, o.get("ipv6addr", ""))
             for o in self._q("record:host", d({"ipv6addr": ip})):
@@ -1100,27 +1272,48 @@ class Searcher:
             for o in self._q("record:ptr", d({"ipv6addr": ip})):
                 self._dns("record:ptr", o, f"{ip} -> {o.get('ptrdname', '')}")
             for o in self._q("ipv6network", n({"contains_address": ip}), ["comment"]):
-                self._add(Hit("IPAM", "ipv6network", o.get("network", ""),
-                              o.get("comment", ""), o.get("network_view", ""),
-                              _clean(o), o.get("_ref", "")))
+                self._hit("ipv6network", o, o.get("network", ""), o.get("comment", ""),
+                          o.get("network_view", ""))
 
-    @staticmethod
-    def _ipam_hit(o, objtype):
-        types = ",".join(o.get("types", []))
-        value = f"{o.get('status', '')} [{types}]" if types else o.get("status", "")
-        if o.get("is_conflict"):
-            value += " CONFLICTO"
-        return Hit("IPAM", objtype, ", ".join(o.get("names", [])) or o.get("ip_address", ""),
-                   f"{o.get('ip_address', '')} {value}".strip(), o.get("network_view", ""),
-                   _clean(o), o.get("_ref", ""))
+    # ---- by MAC ----
+    def by_mac(self, mac: str) -> set[str]:
+        n, ips = self.c.netp, set()
+        for o in self._q("fixedaddress", n({"mac": mac}), ["name", "comment", "disable"]):
+            ips.add(o.get("ipv4addr", ""))
+            self._fixed_hit(o)
+        for o in self._q("lease", n({"hardware": mac}),
+                         ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
+            ips.add(o.get("address", ""))
+            self._lease_hit(o)
+        for o in self._q("ipv4address", n({"mac_address": mac}),
+                         ["names", "status", "types", "usage", "mac_address", "network",
+                          "is_conflict", "conflict_types", "lease_state"]):
+            ips.add(o.get("ip_address", ""))
+            self._ipam_hit(o, "ipv4address")
+        for o in self._q("record:host", self.c.dnsp({"mac": mac}), ["comment"]):
+            hips = [a.get("ipv4addr") for a in o.get("ipv4addrs", [])
+                    if (a.get("mac") or "").lower() == mac] or _ips_of_host(o)
+            ips.update(hips)
+            self._dns("record:host", o, ", ".join(hips) + f" mac={mac}")
+        for o in self._q("macfilteraddress", {"mac": mac},
+                         ["filter", "username", "comment", "never_expires", "expiration_time"]):
+            self._hit("macfilteraddress", o, o.get("filter", ""),
+                      f"mac={o.get('mac', '')} {o.get('username', '')}".strip(), "")
+        ips.discard("")
+        return ips
 
-    @staticmethod
-    def _lease_hit(o):
-        return Hit("DHCP", "lease", o.get("client_hostname", ""),
-                   f"{o.get('address', '')} mac={o.get('hardware', '')} "
-                   f"{o.get('binding_state', '')}".strip(),
-                   o.get("network_view", ""), _clean(o), o.get("_ref", ""))
+    def by_mac_prefix(self, rx: str):
+        n = self.c.netp
+        for o in self._q("fixedaddress", n({"mac~": rx}), ["name", "comment"]):
+            self._fixed_hit(o)
+        for o in self._q("lease", n({"hardware~": rx}),
+                         ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
+            self._lease_hit(o)
+        for o in self._q("macfilteraddress", {"mac~": rx}, ["filter", "username", "comment"]):
+            self._hit("macfilteraddress", o, o.get("filter", ""),
+                      f"mac={o.get('mac', '')} {o.get('username', '')}".strip(), "")
 
+    # ---- WAPI global search ----
     def global_search(self, text: str, regex: bool = False):
         key = "search_string~" if regex else "search_string"
         for o in self._q("search", {key: text}):
@@ -1134,112 +1327,35 @@ class Searcher:
                 value = ", ".join(map(str, value))
             if ot == "record:host":
                 value = ", ".join(_ips_of_host(o))
-            self._add(Hit("SEARCH", ot, str(name), str(value),
-                          _first(o, "view", "network_view"), _clean(o), ref))
-
-    # ---- Por MAC ----
-    def by_mac(self, mac: str) -> set[str]:
-        """Busca una MAC completa en DHCP e IPAM. Devuelve las IPs encontradas."""
-        n, ips = self.c.netp, set()
-        for o in self._q("fixedaddress", n({"mac": mac}), ["name", "comment", "disable"]):
-            ips.add(o.get("ipv4addr", ""))
-            self._add(Hit("DHCP", "fixedaddress", o.get("name", ""),
-                          f"{o.get('ipv4addr', '')} mac={o.get('mac', '')}",
-                          o.get("network_view", ""), _clean(o), o.get("_ref", "")))
-        for o in self._q("lease", n({"hardware": mac}),
-                         ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
-            ips.add(o.get("address", ""))
-            self._add(self._lease_hit(o))
-        for o in self._q("ipv4address", n({"mac_address": mac}),
-                         ["names", "status", "types", "usage", "mac_address", "network",
-                          "is_conflict", "conflict_types", "lease_state"]):
-            ips.add(o.get("ip_address", ""))
-            self._add(self._ipam_hit(o, "ipv4address"))
-        for o in self._q("record:host", self.c.dnsp({"mac": mac}), ["comment"]):
-            hips = [a.get("ipv4addr") for a in o.get("ipv4addrs", [])
-                    if (a.get("mac") or "").lower() == mac] or _ips_of_host(o)
-            ips.update(hips)
-            self._dns("record:host", o, ", ".join(hips) + f" mac={mac}")
-        for o in self._q("macfilteraddress", {"mac": mac},
-                         ["filter", "username", "comment", "never_expires", "expiration_time"]):
-            self._add(Hit("DHCP", "macfilteraddress", o.get("filter", ""),
-                          f"mac={o.get('mac', '')} {o.get('username', '')}".strip(),
-                          "", _clean(o), o.get("_ref", "")))
-        ips.discard("")
-        return ips
-
-    def by_mac_prefix(self, rx: str):
-        """MAC parcial (p. ej. OUI 00:50:56): regex en fixed addresses y leases."""
-        n = self.c.netp
-        for o in self._q("fixedaddress", n({"mac~": rx}), ["name", "comment"]):
-            self._add(Hit("DHCP", "fixedaddress", o.get("name", ""),
-                          f"{o.get('ipv4addr', '')} mac={o.get('mac', '')}",
-                          o.get("network_view", ""), _clean(o), o.get("_ref", "")))
-        for o in self._q("lease", n({"hardware~": rx}),
-                         ["client_hostname", "hardware", "binding_state", "starts", "ends"]):
-            self._add(self._lease_hit(o))
-        for o in self._q("macfilteraddress", {"mac~": rx}, ["filter", "username", "comment"]):
-            self._add(Hit("DHCP", "macfilteraddress", o.get("filter", ""),
-                          f"mac={o.get('mac', '')} {o.get('username', '')}".strip(),
-                          "", _clean(o), o.get("_ref", "")))
+            self._add(Hit(section_of(ot), ot, str(name), str(value),
+                          _first(o, "view", "network_view"), _clean(o), ref,
+                          via_global=True))
 
     def run(self, query: str, use_global: bool, regex: bool,
             follow_ips: bool = True) -> str:
         q = query.strip()
-        mac = None if regex else normalize_mac(q)
-        prefix = None if regex or mac else mac_prefix_regex(q)
-        if mac:
-            kind = "mac"
-            self.query_norm = mac
-            ips = self.by_mac(mac)
-            if follow_ips:  # nombres DNS, red y demás de cada IP que tuvo esa MAC
+        self.query = q
+        self.query_norm = ""
+        kind = classify(q, regex)
+        if kind == "mac":
+            self.query_norm = normalize_mac(q)
+            ips = self.by_mac(self.query_norm)
+            if follow_ips:
                 for ip in sorted(ips):
                     self.by_ip(ip)
-        elif prefix:
-            kind = "mac_prefix"
-            self.by_mac_prefix(prefix)
-        else:
-            try:
-                ipaddress.ip_address(q)
-                kind = "ip"
-            except ValueError:
-                kind = "fqdn" if "." in q and not regex else "text"
-        if kind == "ip":
+        elif kind == "mac_prefix":
+            self.by_mac_prefix(mac_prefix_regex(q))
+        elif kind == "ip":
             self.by_ip(q)
         elif kind == "fqdn":
             for ip in sorted(self.by_fqdn(q)):
                 self.by_ip(ip)
         if use_global or kind == "text":
-            self.global_search(mac or q, regex=regex)
+            self.global_search(self.query_norm or q, regex=regex)
         return kind
 
 
-def normalize_mac(text: str) -> str | None:
-    """Acepta aa:bb:cc:dd:ee:ff, AA-BB-CC-DD-EE-FF, aabb.ccdd.eeff (Cisco),
-    aabbccddeeff y aa:b:c... (ceros omitidos). Devuelve 'aa:bb:cc:dd:ee:ff'."""
-    t = text.strip().lower()
-    if re.fullmatch(r"[0-9a-f]{1,2}([:-][0-9a-f]{1,2}){5}", t):
-        parts = re.split(r"[:-]", t)
-        return ":".join(x.zfill(2) for x in parts)
-    if re.fullmatch(r"[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}", t) or \
-            re.fullmatch(r"[0-9a-f]{12}", t):
-        h = t.replace(".", "")
-        return ":".join(h[i:i + 2] for i in range(0, 12, 2))
-    return None
-
-
-def mac_prefix_regex(text: str) -> str | None:
-    """MAC parcial de 3 a 5 octetos con ':' o '-' (p. ej. un OUI) -> regex '^00:50:56'."""
-    t = text.strip().lower()
-    if re.fullmatch(r"[0-9a-f]{2}([:-][0-9a-f]{2}){2,4}[:-]?", t):
-        return "^" + re.sub(r"-", ":", t).rstrip(":")
-    return None
-
-
-SEARCH_ORDER = {"DNS": 0, "IPAM": 1, "DHCP": 2, "SEARCH": 3}
-
-
-# Nombres como los muestra el Global Search del Grid Manager
+# Names as the Grid Manager Global Search shows them
 GUI_TYPES = {
     "record:a": "A Record", "record:aaaa": "AAAA Record", "record:host": "Host Record",
     "record:cname": "CNAME Record", "record:ptr": "PTR Record", "record:mx": "MX Record",
@@ -1271,7 +1387,6 @@ GUI_FIELDS = {
     "host_name": "Host Name", "uid": "UID",
 }
 
-# Orden de preferencia cuando varios campos coinciden
 MATCH_PRIORITY = ["name", "fqdn", "ipv4addr", "ipv6addr", "ip_address", "address", "mac",
                   "mac_address", "hardware", "network", "canonical", "ptrdname",
                   "client_hostname", "aliases", "names", "mail_exchanger", "target",
@@ -1281,9 +1396,10 @@ DATE_FIELDS = ["ends", "starts", "expiration_time", "tstp", "cltt", "last_querie
 
 
 def _flatten(obj, path=""):
-    """Recorre el objeto y devuelve (ruta, valor) de cada hoja escalar."""
+    """Yield (path, value) for every scalar leaf of a WAPI object."""
     if isinstance(obj, dict):
-        if set(obj) <= {"value", "inheritance_source", "descendants_action"} and "value" in obj:
+        if "value" in obj and set(obj) <= {"value", "inheritance_source",
+                                           "descendants_action"}:
             yield path, obj["value"]
             return
         for k, v in obj.items():
@@ -1307,7 +1423,7 @@ def _field_label(path: str) -> str:
 
 def match_property(details: dict, query: str, kind: str, regex: bool,
                    mac: str = "") -> tuple[str, str]:
-    """Qué campo del objeto coincide con la consulta y con qué valor."""
+    """Which field of the object matched the query, and its value."""
     q = query.strip().lower().rstrip(".")
     rx = None
     if regex:
@@ -1320,10 +1436,10 @@ def match_property(details: dict, query: str, kind: str, regex: bool,
         sv = str(val)
         lv = sv.lower().rstrip(".")
         leaf = path.split(".")[-1]
-        if mac and leaf in ("mac", "mac_address", "hardware"):
-            ok_exact = normalize_mac(sv) == mac
-            ok_part = False
-        elif kind == "mac_prefix" and leaf in ("mac", "mac_address", "hardware"):
+        is_mac_field = leaf in ("mac", "mac_address", "hardware")
+        if mac and is_mac_field:
+            ok_exact, ok_part = normalize_mac(sv) == mac, False
+        elif kind == "mac_prefix" and is_mac_field:
             ok_exact, ok_part = False, lv.startswith(q.replace("-", ":"))
         elif rx is not None:
             ok_exact, ok_part = False, bool(rx.search(sv))
@@ -1331,21 +1447,19 @@ def match_property(details: dict, query: str, kind: str, regex: bool,
             ok_exact = lv == q
             ok_part = (not ok_exact) and q in lv
             if kind == "fqdn" and not ok_exact and leaf == "client_hostname":
-                ok_part = lv == q.split(".")[0] or lv.startswith(q.split(".")[0])
+                ok_part = lv.startswith(q.split(".")[0])
         if ok_exact:
             exact.append((path, sv))
         elif ok_part:
             partial.append((path, sv))
 
-    def best(lst):
-        def rank(item):
-            leaf = item[0].split(".")[-1]
-            return MATCH_PRIORITY.index(leaf) if leaf in MATCH_PRIORITY else 99
-        return sorted(lst, key=rank)[0]
+    def rank(item):
+        leaf = item[0].split(".")[-1]
+        return MATCH_PRIORITY.index(leaf) if leaf in MATCH_PRIORITY else 99
 
     for lst in (exact, partial):
         if lst:
-            path, sv = best(lst)
+            path, sv = sorted(lst, key=rank)[0]
             return _field_label(path), sv
     return "", ""
 
@@ -1357,7 +1471,7 @@ def _fmt_date(v) -> str:
         return str(v)
 
 
-def ip_or_date(h: "Hit") -> str:
+def ip_or_date(h: Hit) -> str:
     d = h.details
     ip = _first(d, "ipv4addr", "ipv6addr", "ip_address", "address")
     if not ip and h.objtype == "record:host":
@@ -1371,208 +1485,229 @@ def ip_or_date(h: "Hit") -> str:
     return str(ip or "")
 
 
-def related_reason(h: "Hit", kind: str) -> tuple[str, str]:
-    """Para objetos que salieron siguiendo una IP y no coinciden por texto."""
-    if h.objtype in ("network", "ipv6network"):
-        return "Contiene la IP", h.name
-    return "Relacionado", h.value
+SEARCH_COLS_GUI = ["type", "query", "name", "object", "matched_property", "matched_value",
+                   "ip_address_date", "comment", "view"]
+SEARCH_COLS_CLASSIC = ["type", "query", "object_type", "name", "value", "view"]
+SEARCH_HEADERS = {"type": "Type", "query": "Query", "name": "Name", "object": "Object",
+                  "matched_property": "Matched property", "matched_value": "Matched Value",
+                  "ip_address_date": "IP Address / Date", "comment": "Comment",
+                  "view": "View", "object_type": "Object type", "value": "Value",
+                  "kind": "Detected as", "results": "Results"}
+SECTION_ORDER = {"DNS": 0, "IPAM": 1, "DHCP": 2, "GRID": 3}
 
 
-SEARCH_COLS_GUI = ["name", "type", "matched_property", "matched_value", "ip_address_date",
-                   "comment", "view"]
-SEARCH_HEAD_GUI = {"name": "Name", "type": "Type", "matched_property": "Matched property",
-                   "matched_value": "Matched Value", "ip_address_date": "IP Address / Date",
-                   "comment": "Comment", "view": "View"}
+def search_entries(args) -> list[str]:
+    entries = list(getattr(args, "query", None) or [])
+    if getattr(args, "hostfile", None):
+        try:
+            entries += read_hostfile(args.hostfile)
+        except OSError as e:
+            sys.exit(f"Cannot read hostfile: {e}")
+    entries = list(dict.fromkeys(e.strip() for e in entries if e.strip()))
+    if not entries:
+        sys.exit("Nothing to search: give one or more entries or -hf/--hostfile FILE")
+    return entries
 
 
 def cmd_search(c: Collector, args) -> Result:
-    s = Searcher(c)
-    kind = s.run(args.query, args.use_global, args.regex,
-                 follow_ips=not getattr(args, "no_follow", False))
-    hits = sorted(s.hits, key=lambda h: (SEARCH_ORDER.get(h.category, 9), h.objtype, h.name))
-    r = Result("search")
-    r.summary = {"query": args.query, "query_type": kind, "total": len(hits),
-                 **({"mac_normalizada": s.query_norm} if kind == "mac" else {}),
-                 **{k: v for k, v in Counter(h.category for h in hits).items()}}
-    enriched = []
+    types = parse_types(args.type, SECTIONS)
+    entries = search_entries(args)
+    s = Searcher(c, types)
+    kinds, norms = {}, {}
+    for q in entries:
+        kinds[q] = s.run(q, args.use_global, args.regex, follow_ips=not args.no_follow)
+        if kinds[q] == "mac":
+            norms[q] = s.query_norm
+    order = {q: i for i, q in enumerate(entries)}
+    hits = sorted(s.hits, key=lambda h: (order.get(h.query, 0),
+                                         SECTION_ORDER.get(h.section, 9), h.objtype, h.name))
+    rows, full = [], []
     for h in hits:
-        prop, val = match_property(h.details, args.query, kind, args.regex, s.query_norm)
+        prop, val = match_property(h.details, h.query, kinds[h.query], args.regex,
+                                   norms.get(h.query, ""))
         if not prop:
-            prop, val = related_reason(h, kind)
-        enriched.append({
-            "name": h.name,
-            "type": GUI_TYPES.get(h.objtype, h.objtype),
-            "matched_property": prop,
-            "matched_value": val,
-            "ip_address_date": ip_or_date(h),
-            "comment": h.details.get("comment", ""),
-            "view": h.view,
-            "category": h.category,
-            "objtype": h.objtype,
-            "value": h.value,
-        })
-    title = f"Resultados para {args.query}"
-    if getattr(args, "layout", "gui") == "classic":
-        rows = [{"categoria": e["category"], "tipo": e["objtype"], "nombre": e["name"],
-                 "valor": e["value"], "vista": e["view"]} for e in enriched]
-        r.add("results", ["categoria", "tipo", "nombre", "valor", "vista"], rows, title)
-    else:
-        r.add("results", SEARCH_COLS_GUI, enriched, title)
-        r.sections[-1].headers = SEARCH_HEAD_GUI
-    full = []
-    for h, e in zip(hits, enriched):
+            prop, val = (("Contains the IP", h.name) if h.objtype in ("network", "ipv6network")
+                         else ("Related", h.value))
+        row = {"type": h.section, "query": h.query, "name": h.name,
+               "object": GUI_TYPES.get(h.objtype, h.objtype), "object_type": h.objtype,
+               "matched_property": prop, "matched_value": val,
+               "ip_address_date": ip_or_date(h), "comment": h.details.get("comment", ""),
+               "view": h.view, "value": h.value}
+        rows.append(row)
         d = asdict(h)
-        d.update({k: e[k] for k in ("type", "matched_property", "matched_value",
-                                    "ip_address_date", "comment")})
+        d.update({k: row[k] for k in ("object", "matched_property", "matched_value",
+                                      "ip_address_date", "comment")})
         full.append(d)
-    r.summary["_hits"] = full  # detalle completo para JSON
+    cols = SEARCH_COLS_CLASSIC if args.layout == "classic" else SEARCH_COLS_GUI
+    if len(entries) == 1:
+        cols = [x for x in cols if x != "query"]
+    r = Result("search")
+    title = (f"Results for {entries[0]}" if len(entries) == 1
+             else f"Results for {len(entries)} entries")
+    r.add("results", cols, rows, title, SEARCH_HEADERS)
+    if len(entries) > 1:
+        per = Counter(h.query for h in hits)
+        r.add("entries", ["query", "kind", "results"],
+              [{"query": q, "kind": kinds[q], "results": per.get(q, 0)} for q in entries],
+              "Entries searched", SEARCH_HEADERS)
+    r.summary = {"entries": len(entries), "total": len(hits),
+                 **({"type_filter": ",".join(sorted(types))} if types else {}),
+                 **({"query_type": kinds[entries[0]]} if len(entries) == 1 else {}),
+                 **({"normalized_mac": norms[entries[0]]}
+                    if len(entries) == 1 and entries[0] in norms else {}),
+                 **dict(Counter(h.section for h in hits))}
+    r.summary["_hits"] = full
     return r
 
 
 # ---------------- audit ----------------
 
 def run_checks(c: Collector, warn: float, crit: float, deep: bool = False,
-               deep_max: int = 200) -> list[Finding]:
+               deep_max: int = 200, areas: set[str] | None = None) -> list[Finding]:
     F: list[Finding] = []
 
-    # Miembros y servicios
-    for m in c.members():
-        hn = m.get("host_name", "")
-        node, bad = _node_status(m)
-        if any(s in node for s in ("FAILED", "OFFLINE")):
-            F.append(Finding("CRIT", "Miembro caído", hn, f"NODE_STATUS={node}"))
-        elif "WARNING" in node:
-            F.append(Finding("WARN", "Miembro con alertas", hn, f"NODE_STATUS={node}"))
-        for b in bad:
-            sev = "CRIT" if "FAILED" in b or "OFFLINE" in b else "WARN"
-            F.append(Finding(sev, "Servicio con problema", hn, b))
+    def want(area):
+        return areas is None or area in areas
 
-    # Utilización de redes
-    for n in c.networks():
-        u = util_pct(n.get("utilization"))
-        net, nv = n.get("network", ""), n.get("network_view", "")
-        if u is not None and u >= crit:
-            F.append(Finding("CRIT", "Red casi llena", net, f"utilización {u}%", nv))
-        elif u is not None and u >= warn:
-            F.append(Finding("WARN", "Red con utilización alta", net, f"utilización {u}%", nv))
-        elif u == 0 and not n.get("disable"):
-            F.append(Finding("INFO", "Red sin uso (0%)", net,
-                             "posible red huérfana; verificar con discovery", nv))
-        if n.get("disable"):
-            F.append(Finding("INFO", "Red deshabilitada", net, n.get("comment", ""), nv))
-        if not n.get("comment") and not n.get("extattrs"):
-            F.append(Finding("INFO", "Red sin comentario ni EA", net,
-                             "dificulta saber dueño/sitio", nv))
+    if want("grid"):
+        for m in c.members():
+            hn = m.get("host_name", "")
+            node, bad = _node_status(m)
+            if any(s in node for s in ("FAILED", "OFFLINE")):
+                F.append(Finding("CRIT", "GRID", "Member down", hn, f"NODE_STATUS={node}"))
+            elif "WARNING" in node:
+                F.append(Finding("WARN", "GRID", "Member with warnings", hn,
+                                 f"NODE_STATUS={node}"))
+            for b in bad:
+                sev = "CRIT" if "FAILED" in b or "OFFLINE" in b else "WARN"
+                F.append(Finding(sev, "GRID", "Service problem", hn, b))
 
-    for n in c.containers():
-        u = util_pct(n.get("utilization"))
-        if u is not None and u >= crit:
-            F.append(Finding("WARN", "Contenedor casi lleno", n.get("network", ""),
-                             f"utilización {u}%", n.get("network_view", "")))
+    if want("ipam"):
+        for n in c.networks():
+            u = util_pct(n.get("utilization"))
+            net, nv = n.get("network", ""), n.get("network_view", "")
+            if u is not None and u >= crit:
+                F.append(Finding("CRIT", "IPAM", "Network almost full", net,
+                                 f"utilization {u}%", nv))
+            elif u is not None and u >= warn:
+                F.append(Finding("WARN", "IPAM", "High network utilization", net,
+                                 f"utilization {u}%", nv))
+            elif u == 0 and not n.get("disable"):
+                F.append(Finding("INFO", "IPAM", "Unused network (0%)", net,
+                                 "possibly orphaned; confirm with discovery", nv))
+            if n.get("disable"):
+                F.append(Finding("INFO", "IPAM", "Disabled network", net,
+                                 n.get("comment", ""), nv))
+            if not n.get("comment") and not n.get("extattrs"):
+                F.append(Finding("INFO", "IPAM", "Network without comment or EA", net,
+                                 "hard to tell owner/site", nv))
+        for n in c.containers():
+            u = util_pct(n.get("utilization"))
+            if u is not None and u >= crit:
+                F.append(Finding("WARN", "IPAM", "Container almost full", n.get("network", ""),
+                                 f"utilization {u}%", n.get("network_view", "")))
 
-    # Rangos DHCP
-    fo_names = {f.get("name") for f in c.failovers()}
-    for rg in c.ranges():
-        rr = _range_row(rg)
-        u = rr["util_%"]
-        if u is not None and u >= crit:
-            F.append(Finding("CRIT", "Rango DHCP casi agotado", rr["rango"],
-                             f"utilización {u}%", rr["network_view"]))
-        elif u is not None and u >= warn:
-            F.append(Finding("WARN", "Rango DHCP con utilización alta", rr["rango"],
-                             f"utilización {u}%", rr["network_view"]))
-        srv = rg.get("server_association_type", "")
-        if not rg.get("disable") and srv in ("NONE", "") and not rg.get("member") \
-                and not rg.get("failover_association") and not rg.get("ms_server"):
-            F.append(Finding("WARN", "Rango sin servidor DHCP", rr["rango"],
-                             "no lo sirve ningún miembro", rr["network_view"]))
-        if srv == "FAILOVER" and fo_names and rg.get("failover_association") not in fo_names:
-            F.append(Finding("WARN", "Failover inexistente", rr["rango"],
-                             f"asociación {rg.get('failover_association')}",
-                             rr["network_view"]))
-        if rg.get("disable"):
-            F.append(Finding("INFO", "Rango deshabilitado", rr["rango"], rr["comment"],
-                             rr["network_view"]))
+    if want("dhcp"):
+        fo_names = {f.get("name") for f in c.failovers()}
+        for rg in c.ranges():
+            rr = _range_row(rg)
+            u = rr["util_%"]
+            if u is not None and u >= crit:
+                F.append(Finding("CRIT", "DHCP", "DHCP range almost exhausted", rr["range"],
+                                 f"utilization {u}%", rr["network_view"]))
+            elif u is not None and u >= warn:
+                F.append(Finding("WARN", "DHCP", "High DHCP range utilization", rr["range"],
+                                 f"utilization {u}%", rr["network_view"]))
+            srv = rg.get("server_association_type", "")
+            if not rg.get("disable") and srv in ("NONE", "") and not rg.get("member") \
+                    and not rg.get("failover_association") and not rg.get("ms_server"):
+                F.append(Finding("WARN", "DHCP", "Range without DHCP server", rr["range"],
+                                 "no member serves it", rr["network_view"]))
+            if srv == "FAILOVER" and fo_names and rg.get("failover_association") not in fo_names:
+                F.append(Finding("WARN", "DHCP", "Missing failover association", rr["range"],
+                                 f"association {rg.get('failover_association')}",
+                                 rr["network_view"]))
+            if rg.get("disable"):
+                F.append(Finding("INFO", "DHCP", "Disabled range", rr["range"], rr["comment"],
+                                 rr["network_view"]))
+        nets_with_ranges = {rg.get("network") for rg in c.ranges()}
+        for n in c.networks():
+            if n.get("members") and n.get("network") not in nets_with_ranges:
+                F.append(Finding("INFO", "DHCP", "DHCP network without ranges",
+                                 n.get("network", ""),
+                                 "has a DHCP member but no range (fixed only?)",
+                                 n.get("network_view", "")))
+        macs = defaultdict(list)
+        for f in c.fixed_addresses():
+            mac = (f.get("mac") or "").lower()
+            if mac and mac != "00:00:00:00:00:00" and \
+                    f.get("match_client", "MAC_ADDRESS") == "MAC_ADDRESS":
+                macs[(f.get("network_view", ""), mac)].append(f.get("ipv4addr", ""))
+        for (nv, mac), ips in macs.items():
+            if len(ips) > 1:
+                F.append(Finding("WARN", "DHCP", "Duplicate MAC in fixed addresses", mac,
+                                 ", ".join(ips), nv))
 
-    # Rangos que no caen dentro de su red / redes DHCP sin rangos
-    nets_with_ranges = {rg.get("network") for rg in c.ranges()}
-    for n in c.networks():
-        if n.get("members") and n.get("network") not in nets_with_ranges:
-            F.append(Finding("INFO", "Red DHCP sin rangos", n.get("network", ""),
-                             "tiene miembro DHCP pero ningún rango (¿solo fixed?)",
-                             n.get("network_view", "")))
+    if want("dns"):
+        zones = _all_zones(c)
+        for z in zones:
+            raw = z["_raw"]
+            auth = z["zone_type"] == "authoritative"
+            if z["disabled"]:
+                F.append(Finding("INFO", "DNS", "Disabled zone", z["fqdn"], z["zone_type"],
+                                 z["view"]))
+            if auth and not z["servers"] and not z["disabled"]:
+                F.append(Finding("WARN", "DNS", "Zone without assigned servers", z["fqdn"],
+                                 "no primary and no NS group: not served", z["view"]))
+            if auth and raw.get("grid_primary") and not raw.get("grid_secondaries") \
+                    and not raw.get("external_secondaries") and not z["ns_group"]:
+                F.append(Finding("INFO", "DNS", "Zone without secondaries", z["fqdn"],
+                                 "single authoritative server", z["view"]))
+            if auth and raw.get("locked"):
+                F.append(Finding("INFO", "DNS", "Locked zone", z["fqdn"], "locked=true",
+                                 z["view"]))
+            if z["zone_type"] == "forward" and not raw.get("forward_to"):
+                F.append(Finding("WARN", "DNS", "Forward zone without forwarders", z["fqdn"],
+                                 "", z["view"]))
+        zv = Counter(z["view"] for z in zones)
+        for v in c.dns_views():
+            if not zv.get(v.get("name")) and not c.view:
+                F.append(Finding("INFO", "DNS", "DNS view without zones", v.get("name", ""), ""))
 
-    # Fixed addresses duplicadas por MAC
-    macs = defaultdict(list)
-    for f in c.fixed_addresses():
-        mac = (f.get("mac") or "").lower()
-        if mac and mac != "00:00:00:00:00:00" and f.get("match_client", "MAC_ADDRESS") \
-                == "MAC_ADDRESS":
-            macs[(f.get("network_view", ""), mac)].append(f.get("ipv4addr", ""))
-    for (nv, mac), ips in macs.items():
-        if len(ips) > 1:
-            F.append(Finding("WARN", "MAC repetida en fixed addresses", mac,
-                             ", ".join(ips), nv))
-
-    # DNS
-    for z in _all_zones(c):
-        raw = z["_raw"]
-        if z["disable"]:
-            F.append(Finding("INFO", "Zona deshabilitada", z["fqdn"], z["tipo"], z["view"]))
-        if z["tipo"] == "authoritative" and not z["servidores"] and not z["disable"]:
-            F.append(Finding("WARN", "Zona sin servidores asignados", z["fqdn"],
-                             "ni primario ni NS group: no se publica", z["view"]))
-        if z["tipo"] == "authoritative" and raw.get("grid_primary") and \
-                not raw.get("grid_secondaries") and not raw.get("external_secondaries") \
-                and not z["ns_group"]:
-            F.append(Finding("INFO", "Zona sin secundarios", z["fqdn"],
-                             "un solo servidor autoritativo", z["view"]))
-        if z["tipo"] == "authoritative" and raw.get("locked"):
-            F.append(Finding("INFO", "Zona bloqueada", z["fqdn"], "locked=true", z["view"]))
-        if z["tipo"] == "forward" and not raw.get("forward_to"):
-            F.append(Finding("WARN", "Forward zone sin forwarders", z["fqdn"], "", z["view"]))
-
-    # Vistas DNS sin zonas
-    zv = Counter(z["view"] for z in _all_zones(c))
-    for v in c.dns_views():
-        if not zv.get(v.get("name")) and not c.view:
-            F.append(Finding("INFO", "Vista DNS sin zonas", v.get("name", ""), ""))
-
-    # Profundo: conflictos IP por red (costoso)
-    if deep:
-        nets = [n for n in c.networks() if not n.get("disable")][:deep_max]
-        for n in nets:
+    if deep and want("ipam"):
+        for n in [n for n in c.networks() if not n.get("disable")][:deep_max]:
             for a in c.q("ipv4address", {"network": n.get("network"),
                                          "network_view": n.get("network_view", "default"),
                                          "is_conflict": "true"},
                          ["names", "conflict_types", "mac_address"], optional=True):
-                F.append(Finding("WARN", "Conflicto IP", a.get("ip_address", ""),
+                F.append(Finding("WARN", "IPAM", "IP conflict", a.get("ip_address", ""),
                                  ",".join(a.get("conflict_types", [])) + " " +
                                  ", ".join(a.get("names", [])), n.get("network_view", "")))
     sev_order = {"CRIT": 0, "WARN": 1, "INFO": 2}
-    F.sort(key=lambda f: (sev_order.get(f.severity, 9), f.check, f.obj))
+    F.sort(key=lambda f: (sev_order.get(f.severity, 9), f.type, f.check, f.object))
     return F
 
 
-FINDING_COLS = ["severity", "check", "obj", "view", "detail"]
+FINDING_COLS = ["type", "severity", "check", "object", "view", "detail"]
 
 
 def cmd_audit(c: Collector, args) -> Result:
     r = Result("audit")
-    r.findings = run_checks(c, args.warn, args.crit, args.deep, args.deep_max)
+    areas = parse_types(args.type, AUDIT_AREAS)
+    r.findings = run_checks(c, args.warn, args.crit, args.deep, args.deep_max, areas)
     if args.min_severity:
         keep = {"CRIT": {"CRIT"}, "WARN": {"CRIT", "WARN"},
                 "INFO": {"CRIT", "WARN", "INFO"}}[args.min_severity]
         r.findings = [f for f in r.findings if f.severity in keep]
-    r.add("findings", FINDING_COLS, [asdict(f) for f in r.findings], "Hallazgos")
+    r.add("findings", FINDING_COLS, [asdict(f) for f in r.findings], "Findings")
     cnt = Counter(f.severity for f in r.findings)
     r.summary = {"CRIT": cnt.get("CRIT", 0), "WARN": cnt.get("WARN", 0),
                  "INFO": cnt.get("INFO", 0)}
-    byc = Counter((f.severity, f.check) for f in r.findings)
-    r.add("findings_summary", ["severity", "check", "total"],
-          [{"severity": k[0], "check": k[1], "total": v} for k, v in
-           sorted(byc.items(), key=lambda x: ({"CRIT": 0, "WARN": 1, "INFO": 2}[x[0][0]],
-                                              -x[1]))], "Resumen por tipo de hallazgo")
+    byc = Counter((f.type, f.severity, f.check) for f in r.findings)
+    r.add("findings_summary", ["type", "severity", "check", "total"],
+          [{"type": k[0], "severity": k[1], "check": k[2], "total": v} for k, v in
+           sorted(byc.items(), key=lambda x: ({"CRIT": 0, "WARN": 1, "INFO": 2}[x[0][1]],
+                                              -x[1]))], "Findings by check")
     return r
 
 
@@ -1583,7 +1718,8 @@ def cmd_report(c: Collector, args) -> Result:
                             min_util=None, filter=None, fixed=True, leases=args.leases,
                             lease_limit=args.lease_limit, count_records=False,
                             zone=None, view=args.view, warn=args.warn, crit=args.crit,
-                            deep=args.deep, deep_max=args.deep_max, min_severity=None)
+                            deep=args.deep, deep_max=args.deep_max, min_severity=None,
+                            type=args.type)
     parts = {"info": cmd_info(c, ns), "structure": cmd_structure(c, ns),
              "ipam": cmd_ipam(c, ns), "dhcp": cmd_dhcp(c, ns), "dns": cmd_dns(c, ns),
              "audit": cmd_audit(c, ns)}
@@ -1593,64 +1729,87 @@ def cmd_report(c: Collector, args) -> Result:
     seen = set()
     for p in ("info", "ipam", "dhcp", "dns", "audit"):
         for s in parts[p].sections:
-            if s.name in seen:
-                continue
-            seen.add(s.name)
-            r.sections.append(s)
-    r.summary = {"estructura": parts["structure"].summary, "hallazgos": parts["audit"].summary,
+            if s.name not in seen:
+                seen.add(s.name)
+                r.sections.append(s)
+    r.summary = {"structure": parts["structure"].summary, "findings": parts["audit"].summary,
                  "wapi_version": c.w.version, "grid": parts["info"].summary.get("grid")}
     os.makedirs(args.out, exist_ok=True)
     meta = make_meta(c, "report")
     with open(os.path.join(args.out, "infoblox_audit.json"), "w", encoding="utf-8") as f:
         json.dump(result_to_json(r, meta), f, indent=2, ensure_ascii=False, default=str)
-    with open(os.path.join(args.out, "estructura.txt"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.out, "structure.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(r.tree) + "\n")
     write_csvs(r, args.out)
-    with open(os.path.join(args.out, "reporte.html"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.out, "report.html"), "w", encoding="utf-8") as f:
         f.write(render_html(r, meta))
-    print(f"Reporte escrito en {os.path.abspath(args.out)}/ "
-          "(reporte.html, infoblox_audit.json, estructura.txt, *.csv)", file=sys.stderr)
+    print(f"Report written to {os.path.abspath(args.out)}/ "
+          "(report.html, infoblox_audit.json, structure.txt, *.csv)", file=sys.stderr)
     return r
 
 
 # ==========================================================================
-# Salida: tabla, JSON, CSV, HTML
+# Output: table, JSON, CSV, HTML
 # ==========================================================================
 
 def _cell(v) -> str:
     if v is None:
         return ""
     if isinstance(v, bool):
-        return "sí" if v else "no"
+        return "yes" if v else "no"
     if isinstance(v, (list, dict)):
         return json.dumps(v, ensure_ascii=False)
     return str(v)
 
 
-def print_table(sec: Section, width: int = 50):
-    print(f"\n== {sec.title} ({len(sec.rows)}) ==")
-    if not sec.rows:
-        print("  (sin datos)")
-        return
+HEADER_WORDS = {"ipv4": "IPv4", "ipv6": "IPv6", "dhcp": "DHCP", "dns": "DNS", "ha": "HA",
+                "nios": "NIOS", "mac": "MAC", "ttl": "TTL", "ns": "NS", "mrd": "MRD",
+                "fqdn": "FQDN", "ipv4addr": "IPv4 Address", "extattrs": "EA"}
 
+
+def header_of(sec: Section, col: str) -> str:
+    if col in sec.headers:
+        return sec.headers[col]
+    words = col.replace("_%", " %").split("_")
+    return " ".join(HEADER_WORDS.get(w, w.capitalize()) for w in words)
+
+
+def _simple_grid(headers: list[str], rows: list[list[str]]) -> str:
+    """psql-like table used when tabulate is not installed."""
+    w = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    border = "+" + "+".join("-" * (x + 2) for x in w) + "+"
+    middle = "|" + "+".join("-" * (x + 2) for x in w) + "|"
+
+    def line(cells):
+        return "| " + " | ".join(c.ljust(w[i]) for i, c in enumerate(cells)) + " |"
+    return "\n".join([border, line(headers), middle] + [line(r) for r in rows] + [border])
+
+
+def render_table(sec: Section, width: int = 50, style: str = "psql") -> str:
     def cut(s):
-        return s if len(s) <= width else s[: width - 1] + "…"
-
+        s = s.replace("\n", " ")
+        return s if not width or len(s) <= width else s[: width - 1] + "…"
+    headers = [header_of(sec, col) for col in sec.columns]
     rows = [[cut(_cell(r.get(col))) for col in sec.columns] for r in sec.rows]
-    heads = [sec.headers.get(col, col.upper()) for col in sec.columns]
-    w = [max(len(heads[i]), *(len(r[i]) for r in rows)) for i in range(len(sec.columns))]
-    print("  ".join(h.ljust(w[i]) for i, h in enumerate(heads)))
-    print("  ".join("-" * x for x in w))
-    for r in rows:
-        print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+    if _tabulate is not None:
+        return _tabulate(rows, headers=headers, tablefmt=style, disable_numparse=True)
+    return _simple_grid(headers, rows)
+
+
+def print_table(sec: Section, width: int = 50, style: str = "psql"):
+    print(f"\n{sec.title} ({len(sec.rows)})")
+    if not sec.rows:
+        print("  (no data)")
+        return
+    print(render_table(sec, width, style))
 
 
 def make_meta(c: Collector, command: str) -> dict:
-    return {"tool": f"infoblox_audit {__version__}", "command": command,
-            "grid_host": c.w.base.split("/wapi")[0], "wapi_version": c.w.version,
+    return {"tool": f"{PROG} {__version__}", "command": command,
+            "grid_url": c.w.url, "wapi_version": c.w.version,
             "dns_view": c.view, "network_view": c.network_view, "timestamp": now_iso(),
             "errors": c.errors,
-            "campos_no_soportados": {k: sorted(v) for k, v in c.w.dropped_fields.items()}}
+            "unsupported_fields": {k: sorted(v) for k, v in c.w.dropped_fields.items()}}
 
 
 def result_to_json(r: Result, meta: dict) -> dict:
@@ -1672,7 +1831,7 @@ def write_csvs(r: Result, outdir: str, prefix: str = ""):
         path = os.path.join(outdir, f"{prefix}{s.name}.csv")
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             wr = csv.writer(f)
-            wr.writerow([s.headers.get(c, c) for c in s.columns])
+            wr.writerow([header_of(s, c) for c in s.columns])
             for row in s.rows:
                 wr.writerow([_cell(row.get(c)) for c in s.columns])
 
@@ -1708,63 +1867,76 @@ document.querySelectorAll('th').forEach(th=>th.addEventListener('click',()=>{
 
 def render_html(r: Result, meta: dict) -> str:
     e = html.escape
-    out = ["<!DOCTYPE html><html lang='es'><head><meta charset='utf-8'>",
-           "<title>infoblox_audit</title>", f"<style>{HTML_CSS}</style></head><body>",
-           "<h1>Auditoría Infoblox</h1>",
-           f"<div class='meta'>Grid: {e(str(meta['grid_host']))} · WAPI v{e(str(meta['wapi_version']))}"
-           f" · {e(meta['timestamp'])} · {e(meta['tool'])}</div>"]
-    est = r.summary.get("estructura", {})
-    hal = r.summary.get("hallazgos", {})
+    out = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>",
+           f"<title>{PROG}</title>", f"<style>{HTML_CSS}</style></head><body>",
+           "<h1>Infoblox audit</h1>",
+           f"<div class='meta'>Grid: {e(str(meta['grid_url']))} · "
+           f"WAPI v{e(str(meta['wapi_version']))} · {e(meta['timestamp'])} · "
+           f"{e(meta['tool'])}</div>"]
+    est = r.summary.get("structure", {})
+    fnd = r.summary.get("findings", {})
     out.append("<div class='cards'>")
-    for k, v in list(est.items()) + [("hallazgos CRIT", hal.get("CRIT", 0)),
-                                     ("hallazgos WARN", hal.get("WARN", 0)),
-                                     ("hallazgos INFO", hal.get("INFO", 0))]:
-        out.append(f"<div class='card'><b>{e(str(v))}</b><span>{e(k.replace('_', ' '))}</span></div>")
+    for k, v in list(est.items()) + [("CRIT findings", fnd.get("CRIT", 0)),
+                                     ("WARN findings", fnd.get("WARN", 0)),
+                                     ("INFO findings", fnd.get("INFO", 0))]:
+        out.append(f"<div class='card'><b>{e(str(v))}</b>"
+                   f"<span>{e(k.replace('_', ' '))}</span></div>")
     out.append("</div>")
 
     def table(sec: Section):
         out.append(f"<h2>{e(sec.title)} ({len(sec.rows)})</h2>")
         if not sec.rows:
-            out.append("<p class='meta'>Sin datos.</p>")
+            out.append("<p class='meta'>No data.</p>")
             return
-        out.append("<input class='f' placeholder='Filtrar…'><table><thead><tr>")
-        out.extend(f"<th>{e(sec.headers.get(c, c))}</th>" for c in sec.columns)
+        out.append("<input class='f' placeholder='Filter…'><table><thead><tr>")
+        out.extend(f"<th>{e(header_of(sec, c))}</th>" for c in sec.columns)
         out.append("</tr></thead><tbody>")
         for row in sec.rows:
             out.append("<tr>")
             for c in sec.columns:
                 v = _cell(row.get(c))
-                if c == "severity":
-                    out.append(f"<td><span class='{e(v)}'>{e(v)}</span></td>")
-                else:
-                    out.append(f"<td>{e(v)}</td>")
+                out.append(f"<td><span class='{e(v)}'>{e(v)}</span></td>"
+                           if c == "severity" else f"<td>{e(v)}</td>")
             out.append("</tr>")
         out.append("</tbody></table>")
 
-    order = ["findings_summary", "findings"]
-    for name in order:
+    first = ["findings_summary", "findings"]
+    for name in first:
         for s in r.sections:
             if s.name == name:
                 table(s)
-    out.append("<h2>Estructura</h2><pre>" + e("\n".join(r.tree)) + "</pre>")
+    out.append("<h2>Structure</h2><pre>" + e("\n".join(r.tree)) + "</pre>")
     for s in r.sections:
-        if s.name not in order:
+        if s.name not in first:
             table(s)
-    if meta.get("errors") or meta.get("campos_no_soportados"):
-        out.append("<h2>Avisos de la consulta</h2><details><summary>"
-                   f"{len(meta.get('errors', []))} consulta(s) con error</summary><pre>"
+    if meta.get("errors") or meta.get("unsupported_fields"):
+        out.append("<h2>Query warnings</h2><details><summary>"
+                   f"{len(meta.get('errors', []))} failed query(ies)</summary><pre>"
                    + e("\n".join(meta.get("errors", []))) + "</pre></details>")
-        if meta.get("campos_no_soportados"):
-            out.append("<details><summary>Campos no soportados por esta versión WAPI"
-                       "</summary><pre>" + e(json.dumps(meta["campos_no_soportados"],
+        if meta.get("unsupported_fields"):
+            out.append("<details><summary>Fields not supported by this WAPI version"
+                       "</summary><pre>" + e(json.dumps(meta["unsupported_fields"],
                                                         indent=2)) + "</pre></details>")
     out.append(f"<script>{HTML_JS}</script></body></html>")
     return "\n".join(out)
 
 
+def print_summary(r: Result, c: Collector):
+    summ = {k: v for k, v in r.summary.items() if not k.startswith("_")}
+    if summ:
+        print("\nSummary: " + "  ".join(
+            f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}"
+            for k, v in summ.items()))
+    if c.errors:
+        print(f"{len(c.errors)} query(ies) failed (use -v for details).", file=sys.stderr)
+        if c.verbose:
+            for err in c.errors:
+                print(f"  - {err}", file=sys.stderr)
+
+
 def emit(r: Result, c: Collector, args):
     meta = make_meta(c, r.command)
-    if args.command == "report":
+    if r.command == "report":
         print_summary(r, c)
         return
     if args.format == "json":
@@ -1774,133 +1946,168 @@ def emit(r: Result, c: Collector, args):
                 os.makedirs(os.path.dirname(args.output), exist_ok=True)
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(data)
-            print(f"JSON guardado en {args.output}", file=sys.stderr)
+            print(f"JSON saved to {args.output}", file=sys.stderr)
         else:
             print(data)
         return
     if args.format == "csv":
         outdir = args.output or f"infoblox_audit_{r.command}"
         write_csvs(r, outdir, prefix=f"{r.command}_")
-        print(f"CSV guardados en {outdir}/", file=sys.stderr)
+        print(f"CSV files saved to {outdir}/", file=sys.stderr)
         return
-    # tabla
-    print(f"infoblox_audit · {r.command} · {meta['grid_host']} · WAPI v{meta['wapi_version']}")
+    print(f"{PROG} · {r.command} · {meta['grid_url']} · WAPI v{meta['wapi_version']}")
     if r.tree:
         print()
         print("\n".join(r.tree))
-        if not args.tables:
-            print_summary(r, c, header=False)
+        if not getattr(args, "tables", False):
+            print_summary(r, c)
             return
     for s in r.sections:
-        print_table(s, args.width)
+        print_table(s, args.width, args.table_style)
     print_summary(r, c)
     if getattr(args, "details", False) and "_hits" in r.summary:
         for h in r.summary["_hits"]:
-            print(f"\n[{h['objtype']}] {h['name']}")
+            print(f"\n[{h['section']}] [{h['objtype']}] {h['name']}  (query: {h['query']})")
             print(json.dumps(h["details"], indent=2, ensure_ascii=False))
-
-
-def print_summary(r: Result, c: Collector, header=True):
-    summ = {k: v for k, v in r.summary.items() if not k.startswith("_")}
-    if summ:
-        print("\nResumen: " + "  ".join(
-            f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}"
-            for k, v in summ.items()))
-    if c.errors:
-        print(f"{len(c.errors)} consulta(s) con error (usa -v para verlas).", file=sys.stderr)
-        if c.verbose:
-            for e in c.errors:
-                print(f"  - {e}", file=sys.stderr)
 
 
 # ==========================================================================
 # CLI
 # ==========================================================================
 
+COMMON_DEFAULTS = {
+    "url": None, "user": None, "password": None, "wapi_version": None, "config": None,
+    "insecure": False, "timeout": None, "view": None, "network_view": None,
+    "format": "table", "output": None, "limit": DEFAULT_LIMIT, "width": 50,
+    "table_style": "psql", "verbose": False,
+}
+
+
+def add_common(p: argparse.ArgumentParser, suppress: bool):
+    """Common options, accepted before or after the command. On subcommands the
+    default is SUPPRESS so it does not overwrite a value given before the command."""
+    def d(name):
+        return argparse.SUPPRESS if suppress else COMMON_DEFAULTS[name]
+
+    g = p.add_argument_group("connection")
+    g.add_argument("--url", default=d("url"),
+                   help="Grid Master URL or host name (https:// is assumed)")
+    g.add_argument("--host", dest="url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    g.add_argument("-u", "--user", default=d("user"),
+                   help="WAPI user (a read-only user is recommended)")
+    g.add_argument("-p", "--password", nargs="?", const=PROMPT, default=d("password"),
+                   help="WAPI password. Without a value it is prompted for. Prefer the "
+                        "prompt or INFOBLOX_PASSWORD: a value here stays in your shell history")
+    g.add_argument("--wapi-version", default=d("wapi_version"),
+                   help="WAPI version, e.g. 2.12, or 'auto' (default: highest the Grid supports)")
+    g.add_argument("--config", default=d("config"), help="INI file (default ~/.infoblox.ini)")
+    g.add_argument("-k", "--insecure", action="store_true", default=d("insecure"),
+                   help="Do not verify the TLS certificate (lab only)")
+    g.add_argument("--timeout", type=int, default=d("timeout"),
+                   help=f"HTTP timeout in seconds (default {DEFAULT_TIMEOUT})")
+    o = p.add_argument_group("filters and output")
+    o.add_argument("--view", default=d("view"), help="DNS view (default: all)")
+    o.add_argument("--network-view", default=d("network_view"),
+                   help="Network view (default: all)")
+    o.add_argument("--format", choices=["table", "json", "csv"], default=d("format"),
+                   help="Output format (default: table)")
+    o.add_argument("-o", "--output", default=d("output"),
+                   help="JSON file or CSV folder ('-' = stdout)")
+    o.add_argument("--limit", type=int, default=d("limit"),
+                   help=f"Max objects per object type (default {DEFAULT_LIMIT})")
+    o.add_argument("--width", type=int, default=d("width"),
+                   help="Max column width in tables, 0 = no limit (default 50)")
+    o.add_argument("--table-style", default=d("table_style"),
+                   help="tabulate style: psql (default), grid, simple, github, "
+                        "fancy_grid, plain...")
+    o.add_argument("-v", "--verbose", action="store_true", default=d("verbose"),
+                   help="Show WAPI details and failed queries")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    g = common.add_argument_group("conexión")
-    g.add_argument("--host", help="Grid Master (ej. gm.empresa.local)")
-    g.add_argument("--user", help="Usuario WAPI (se recomienda uno de solo lectura)")
-    g.add_argument("--wapi-version",
-                   help="Versión WAPI, ej. 2.12, o 'auto' (por defecto: la más alta del Grid)")
-    g.add_argument("--config", help="Archivo INI (por defecto ~/.infoblox.ini)")
-    g.add_argument("--insecure", action="store_true",
-                   help="No verificar el certificado TLS (solo laboratorio)")
-    g.add_argument("--timeout", type=int, help=f"Timeout HTTP en s (def. {DEFAULT_TIMEOUT})")
-    o = common.add_argument_group("filtros y salida")
-    o.add_argument("--view", help="Vista DNS (por defecto: todas)")
-    o.add_argument("--network-view", help="Network view (por defecto: todas)")
-    o.add_argument("--format", choices=["table", "json", "csv"], default="table")
-    o.add_argument("-o", "--output", help="Archivo JSON o carpeta CSV ('-' = stdout)")
-    o.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
-                   help=f"Máximo de objetos por tipo (def. {DEFAULT_LIMIT})")
-    o.add_argument("--width", type=int, default=50, help="Ancho máximo de columna en tabla")
-    o.add_argument("-v", "--verbose", action="store_true", help="Muestra detalle de WAPI")
-
     ap = argparse.ArgumentParser(
-        prog="infoblox_audit",
-        description="Auditoría de solo lectura de Infoblox (IPAM, DHCP, DNS) vía WAPI.")
-    ap.add_argument("--version", action="version", version=f"infoblox_audit {__version__}")
-    sub = ap.add_subparsers(dest="command", required=True, metavar="COMANDO")
+        prog=PROG,
+        description="Read-only audit of Infoblox NIOS (IPAM, DHCP, DNS) through WAPI. "
+                    "Run it without a command for the interactive mode.",
+        epilog=f"Example: {PROG} --url gm.example.com   (asks for user, password and mode)")
+    ap.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    add_common(ap, suppress=False)
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
 
-    sub.add_parser("info", parents=[common], help="Versión WAPI, Grid y miembros")
+    def sp(name, help_):
+        p = sub.add_parser(name, help=help_, description=help_)
+        add_common(p, suppress=True)
+        return p
 
-    p = sub.add_parser("structure", parents=[common], help="Árbol completo del Grid")
-    p.add_argument("--depth", type=int, default=0,
-                   help="Niveles de contenedores a mostrar (0 = todos)")
-    p.add_argument("--no-ranges", action="store_true", help="No mostrar rangos en el árbol")
+    sp("info", "WAPI version, Grid and members")
+
+    p = sp("structure", "Full Grid tree")
+    p.add_argument("--depth", type=int, default=0, help="Container levels to show (0 = all)")
+    p.add_argument("--no-ranges", action="store_true", help="Hide DHCP ranges in the tree")
     p.add_argument("--max-zones", type=int, default=50,
-                   help="Zonas a listar por tipo y vista (0 = todas; def. 50)")
-    p.add_argument("--tables", action="store_true", help="Además imprime las tablas")
+                   help="Zones listed per type and view (0 = all; default 50)")
+    p.add_argument("--tables", action="store_true", help="Also print the tables")
 
-    p = sub.add_parser("ipam", parents=[common], help="Redes y contenedores")
-    p.add_argument("--min-util", type=float, help="Solo con utilización >= N %%")
-    p.add_argument("--filter", help="Regex sobre cualquier columna (red, comentario, EA…)")
-    p.add_argument("--no-containers", action="store_true", help="Solo redes")
+    p = sp("ipam", "Networks and containers")
+    p.add_argument("--min-util", type=float, help="Only utilization >= N %%")
+    p.add_argument("--filter", help="Regex over any column (network, comment, EA...)")
+    p.add_argument("--no-containers", action="store_true", help="Networks only")
 
-    p = sub.add_parser("dhcp", parents=[common], help="Rangos, failover, fixed, leases")
-    p.add_argument("--min-util", type=float, help="Solo rangos con utilización >= N %%")
-    p.add_argument("--fixed", action="store_true", help="Lista todas las fixed addresses")
-    p.add_argument("--leases", action="store_true", help="Resumen de leases por red y estado")
-    p.add_argument("--lease-limit", type=int, default=50000)
+    p = sp("dhcp", "Ranges, failover, fixed addresses, leases")
+    p.add_argument("--min-util", type=float, help="Only ranges with utilization >= N %%")
+    p.add_argument("--fixed", action="store_true", help="List every fixed address")
+    p.add_argument("--leases", action="store_true", help="Lease summary per network and state")
+    p.add_argument("--lease-limit", type=int, default=50000,
+                   help="Max leases read with --leases (default 50000)")
 
-    p = sub.add_parser("dns", parents=[common], help="Vistas, zonas, NS groups, registros")
-    p.add_argument("--filter", help="Regex sobre el nombre de zona")
-    p.add_argument("--zone", help="Lista los registros de esta zona (allrecords)")
+    p = sp("dns", "DNS views, zones, NS groups, records")
+    p.add_argument("--filter", help="Regex over the zone name")
+    p.add_argument("--zone", help="List the records of this zone (allrecords)")
     p.add_argument("--count-records", action="store_true",
-                   help="Cuenta registros por zona autoritativa (lento en grids grandes)")
+                   help="Count records per authoritative zone (slow on large Grids)")
 
-    p = sub.add_parser("search", parents=[common], help="Búsqueda por FQDN, IP, MAC o texto")
-    p.add_argument("query", help="FQDN, IP (v4/v6), MAC (aa:bb:cc:dd:ee:ff, "
-                   "aa-bb-..., aabb.ccdd.eeff), OUI parcial (00:50:56) o texto libre")
-    p.add_argument("--no-follow", action="store_true",
-                   help="Con MAC: no seguir las IPs encontradas (DNS, red, PTR)")
+    p = sp("search", "Search by FQDN, IP, MAC or text (one or many entries)")
+    p.add_argument("query", nargs="*",
+                   help="One or more FQDNs, IPs (v4/v6), MACs (aa:bb:cc:dd:ee:ff, aa-bb-..., "
+                        "aabb.ccdd.eeff), partial MACs/OUIs (00:50:56) or text")
+    p.add_argument("-hf", "--hostfile", metavar="FILE",
+                   help="File with one entry per line ('#' comments; /etc/hosts format "
+                        "works). '-' reads stdin")
+    p.add_argument("-t", "--type", metavar="TYPE",
+                   help="Only these sections: dns, ipam, dhcp (comma-separated). Also skips "
+                        "the queries of the other sections")
     p.add_argument("--global", dest="use_global", action="store_true",
-                   help="Además usa el objeto 'search' de WAPI (Global Search del GUI)")
-    p.add_argument("--regex", action="store_true", help="Consulta como regex (con search)")
-    p.add_argument("--details", action="store_true", help="Campos completos de cada objeto")
+                   help="Also use the WAPI 'search' object (Grid Manager Global Search)")
+    p.add_argument("--regex", action="store_true", help="Treat entries as regular expressions")
+    p.add_argument("--no-follow", action="store_true",
+                   help="For MACs: do not follow the IPs found (DNS, network, PTR)")
+    p.add_argument("--details", action="store_true", help="Print every field of each object")
     p.add_argument("--layout", choices=["gui", "classic"], default="gui",
-                   help="gui (def.): columnas del Global Search del Grid Manager; "
-                        "classic: categoría/tipo/nombre/valor/vista")
+                   help="gui (default): Grid Manager Global Search columns; "
+                        "classic: type/object type/name/value/view")
 
     def audit_opts(p):
-        p.add_argument("--warn", type=float, default=80.0, help="Umbral WARN de utilización %%")
-        p.add_argument("--crit", type=float, default=90.0, help="Umbral CRIT de utilización %%")
+        p.add_argument("--warn", type=float, default=80.0,
+                       help="WARN utilization threshold %% (default 80)")
+        p.add_argument("--crit", type=float, default=90.0,
+                       help="CRIT utilization threshold %% (default 90)")
         p.add_argument("--deep", action="store_true",
-                       help="Busca conflictos IP red por red (lento)")
-        p.add_argument("--deep-max", type=int, default=200, help="Redes a revisar con --deep")
+                       help="Look for IP conflicts network by network (slow)")
+        p.add_argument("--deep-max", type=int, default=200,
+                       help="Networks to check with --deep (default 200)")
+        p.add_argument("-t", "--type", metavar="TYPE",
+                       help="Only checks of these areas: grid, dns, ipam, dhcp (comma-separated)")
 
-    p = sub.add_parser("audit", parents=[common], help="Hallazgos de auditoría")
+    p = sp("audit", "Audit findings")
     audit_opts(p)
     p.add_argument("--min-severity", choices=["CRIT", "WARN", "INFO"],
-                   help="Muestra solo esta severidad o mayor")
+                   help="Show only this severity or higher")
 
-    p = sub.add_parser("report", parents=[common], help="Reporte completo HTML/JSON/CSV")
+    p = sp("report", "Full HTML/JSON/CSV report")
     audit_opts(p)
     p.add_argument("--out", default=f"infoblox_audit_{datetime.now():%Y%m%d_%H%M}",
-                   help="Carpeta de salida")
-    p.add_argument("--leases", action="store_true", help="Incluye resumen de leases")
+                   help="Output folder (default infoblox_audit_YYYYMMDD_HHMM)")
+    p.add_argument("--leases", action="store_true", help="Include the lease summary")
     p.add_argument("--lease-limit", type=int, default=50000)
     return ap
 
@@ -1908,38 +2115,145 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {"info": cmd_info, "structure": cmd_structure, "ipam": cmd_ipam,
             "dhcp": cmd_dhcp, "dns": cmd_dns, "search": cmd_search,
             "audit": cmd_audit, "report": cmd_report}
+MODES = ["search", "structure", "ipam", "dhcp", "dns", "audit", "report", "info"]
+
+
+def fill_common(args: argparse.Namespace) -> argparse.Namespace:
+    for k, v in COMMON_DEFAULTS.items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
+    return args
+
+
+def connect(args, interactive: bool = False) -> Wapi:
+    cfg = load_config(args, interactive=interactive)
+    w = Wapi(cfg["url"], cfg["user"], cfg["password"], cfg["version"], cfg["verify"],
+             cfg["timeout"], verbose=args.verbose)
+    w.negotiate()
+    return w
+
+
+def run_command(w: Wapi, args) -> None:
+    c = Collector(w, view=args.view, network_view=args.network_view,
+                  limit=args.limit, verbose=args.verbose)
+    emit(COMMANDS[args.command](c, args), c, args)
+
+
+def _yn(prompt: str) -> bool:
+    return _ask(f"{prompt} (y/N)", "n").lower().startswith("y")
+
+
+def interactive_args(mode: str) -> list[str]:
+    """Ask the questions of a mode and turn the answers into CLI arguments."""
+    extra: list[str] = []
+    if mode == "search":
+        q = _ask("Query: FQDN, IP, MAC or text (several separated by spaces), "
+                 "or @file for a hostfile")
+        if q.startswith("@"):
+            extra += ["-hf", os.path.expanduser(q[1:].strip())]
+        else:
+            extra += q.split()
+        t = _ask("Type filter (all, dns, ipam, dhcp)", "all")
+        if t != "all":
+            extra += ["--type", t]
+        if _yn("Also use WAPI Global Search?"):
+            extra.append("--global")
+    elif mode == "structure":
+        extra += ["--depth", _ask("Container depth (0 = all)", "0")]
+    elif mode == "ipam":
+        mu = _ask("Minimum utilization % (blank = all)")
+        if mu:
+            extra += ["--min-util", mu]
+        flt = _ask("Filter regex (blank = none)")
+        if flt:
+            extra += ["--filter", flt]
+    elif mode == "dhcp":
+        mu = _ask("Minimum range utilization % (blank = all)")
+        if mu:
+            extra += ["--min-util", mu]
+        if _yn("List fixed addresses?"):
+            extra.append("--fixed")
+        if _yn("Include lease summary?"):
+            extra.append("--leases")
+    elif mode == "dns":
+        flt = _ask("Zone filter regex (blank = all)")
+        if flt:
+            extra += ["--filter", flt]
+        z = _ask("List the records of zone (blank = none)")
+        if z:
+            extra += ["--zone", z]
+    elif mode == "audit":
+        t = _ask("Areas (all, grid, dns, ipam, dhcp)", "all")
+        if t != "all":
+            extra += ["--type", t]
+        extra += ["--min-severity", _ask("Minimum severity (CRIT, WARN, INFO)", "INFO").upper()]
+    elif mode == "report":
+        extra += ["--out", _ask("Output folder",
+                                f"infoblox_audit_{datetime.now():%Y%m%d_%H%M}")]
+    return extra
+
+
+def interactive(ap: argparse.ArgumentParser, top: argparse.Namespace) -> int:
+    print(f"{PROG} {__version__} · interactive mode (type 'quit' or press Ctrl+C to exit)")
+    w = connect(top, interactive=True)
+    print(f"Connected to {w.url} · WAPI v{w.version}")
+    while True:
+        try:
+            mode = _ask(f"\nMode [{', '.join(MODES)}, quit]", "search").lower()
+        except KeyboardInterrupt:
+            print()
+            return 0
+        if mode in ("q", "quit", "exit"):
+            return 0
+        if mode not in MODES:
+            print(f"Unknown mode '{mode}'.")
+            continue
+        try:
+            sub = ap.parse_args([mode] + interactive_args(mode))
+        except SystemExit:
+            continue
+        except KeyboardInterrupt:
+            print()
+            continue
+        for k in COMMON_DEFAULTS:
+            setattr(sub, k, getattr(top, k))
+        try:
+            run_command(w, sub)
+        except KeyboardInterrupt:
+            print("\n(interrupted)")
+        except SystemExit as e:
+            if e.code not in (0, None):
+                print(e.code, file=sys.stderr)
+        except (WapiError, requests.RequestException, OSError) as e:
+            print(f"Error: {e}", file=sys.stderr)
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
-    cfg = load_config(args)
-    w = Wapi(cfg["host"], cfg["user"], cfg["password"], cfg["version"], cfg["verify"],
-             cfg["timeout"], verbose=args.verbose)
+    ap = build_parser()
+    args = fill_common(ap.parse_args(argv))
     try:
-        w.negotiate()
-        c = Collector(w, view=args.view, network_view=args.network_view,
-                      limit=args.limit, verbose=args.verbose)
-        r = COMMANDS[args.command](c, args)
+        if args.command is None:
+            return interactive(ap, args)
+        run_command(connect(args), args)
     except requests.exceptions.SSLError as e:
-        sys.exit(f"Error TLS: {e}\nUsa INFOBLOX_CA_BUNDLE con el certificado del Grid, "
-                 "o --insecure solo en laboratorio.")
+        sys.exit(f"TLS error: {e}\nSet INFOBLOX_CA_BUNDLE to the Grid CA certificate, "
+                 "or use -k/--insecure in a lab only.")
     except requests.exceptions.ConnectionError as e:
-        sys.exit(f"No se pudo conectar a {cfg['host']}: {e}")
+        sys.exit(f"Cannot connect to the Grid: {e}")
     except WapiError as e:
         if e.status == 401:
-            sys.exit("Autenticación fallida (401). Revisa usuario y contraseña.")
+            sys.exit("Authentication failed (401). Check user and password.")
         raise
     except KeyboardInterrupt:
         return 130
-    emit(r, c, args)
     return 0
 
 
 def cli() -> None:
-    """Punto de entrada del comando `infoblox_audit` (instalado con pip)."""
+    """Entry point of the `infoblox-audit` command (installed with pip)."""
     try:
         sys.exit(main())
-    except BrokenPipeError:  # p. ej. al cortar la salida con | head
+    except BrokenPipeError:  # e.g. when the output is cut with | head
         sys.stderr.close()
         sys.exit(0)
 
