@@ -170,3 +170,7 @@ Para cada versión:
    El workflow falla si el tag no coincide con `__version__`.
 3. Revisa la pestaña *Actions*; al terminar, la versión aparece en
    <https://pypi.org/project/infoblox-audit/>.
+
+## Licencia
+
+[MIT](LICENSE) © 2026 jpesqueda

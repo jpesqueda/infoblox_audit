@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Auditoría de solo lectura de Infoblox NIOS vía WAPI: estructura del Grid, IPAM, DHCP, DNS, búsqueda y reportes HTML/JSON/CSV."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "jpesqueda" }]
 dependencies = ["requests>=2.28"]
 keywords = ["infoblox", "nios", "wapi", "ipam", "dns", "dhcp", "audit"]
