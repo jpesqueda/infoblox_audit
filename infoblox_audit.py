@@ -1935,9 +1935,14 @@ def main(argv=None) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Punto de entrada del comando `infoblox_audit` (instalado con pip)."""
     try:
         sys.exit(main())
     except BrokenPipeError:  # p. ej. al cortar la salida con | head
         sys.stderr.close()
         sys.exit(0)
+
+
+if __name__ == "__main__":
+    cli()

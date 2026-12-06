@@ -13,9 +13,20 @@ Guía completa de cada comando y opción, con ejemplos: [GUIA.md](GUIA.md).
 
 ## Instalación
 
+Desde PyPI (instala el comando `infoblox_audit`):
+
+```bash
+pip install infoblox-audit        # o: pipx install infoblox-audit
+infoblox_audit --version
+```
+
+Desde el código, sin instalar (los ejemplos de abajo usan esta forma; con pip
+cambia `python infoblox_audit.py` por `infoblox_audit`):
+
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+python infoblox_audit.py --version
 ```
 
 ## Configuración
@@ -137,3 +148,25 @@ Pensado para funcionar sin conocer de antemano la versión del Grid:
 - `--insecure` desactiva la verificación TLS; úsalo solo en laboratorio.
 - Probado contra un WAPI simulado (no contra un Grid real): si algún campo o filtro
   no se comporta igual en tu versión, corre con `-v` y comparte el aviso.
+
+## Publicar una versión en PyPI
+
+La publicación es automática con [Trusted Publishing](https://docs.pypi.org/trusted-publishers/)
+(sin tokens): el workflow `.github/workflows/publish.yml` construye el paquete y lo sube
+a PyPI cada vez que se publica un *release* en GitHub.
+
+Configuración inicial (una sola vez):
+
+1. En PyPI: *Your projects → Publishing → Add a new pending publisher → GitHub* con
+   proyecto `infoblox-audit`, owner `jpesqueda`, repositorio `infoblox_audit`,
+   workflow `publish.yml` y environment `pypi`.
+2. En GitHub: *Settings → Environments → New environment* llamado `pypi`
+   (opcional: exigir aprobación manual antes de publicar).
+
+Para cada versión:
+
+1. Sube `__version__` en `infoblox_audit.py` (p. ej. `1.0.1`) y haz push a `main`.
+2. Crea un release con el tag `v1.0.1` (o `1.0.1`): *Releases → Draft a new release → Publish*.
+   El workflow falla si el tag no coincide con `__version__`.
+3. Revisa la pestaña *Actions*; al terminar, la versión aparece en
+   <https://pypi.org/project/infoblox-audit/>.

@@ -46,6 +46,14 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Construir e instalar el paquete
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+          pip install dist/*.whl
+          infoblox_audit --version
+
       - name: Verificar que no se suban credenciales
         run: |
           if git ls-files | grep -E '(^|/)\.?infoblox\.ini$'; then
