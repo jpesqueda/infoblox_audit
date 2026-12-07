@@ -67,7 +67,7 @@ Si corres la herramienta **sin comando**, entra en modo interactivo:
 
 ```
 $ infoblox-audit --url gm.peski.mx
-infoblox-audit 1.0.1 · interactive mode (type 'quit' or press Ctrl+C to exit)
+infoblox-audit 1.0.2 · interactive mode (type 'quit' or press Ctrl+C to exit)
 Username: auditor_ro
 Password:
 Connected to https://gm.peski.mx · WAPI v2.12.3
@@ -131,6 +131,7 @@ Sirven en todos los comandos y van antes o después del comando:
 | `--limit N` | Máximo de objetos **por tipo** (def. 100000) | Pruebas rápidas |
 | `--width N` | Ancho máximo de columna (def. 50; 0 = sin límite) | Tablas muy anchas, o para ver textos completos |
 | `--table-style ESTILO` | Estilo de tabulate | `psql` (def.), `grid`, `github` (para pegar en Markdown), `simple`, `fancy_grid`, `plain` |
+| `--no-progress` | Oculta la barra de progreso | En scripts o al grabar la terminal (la barra solo se dibuja en una terminal, por stderr) |
 | `-v, --verbose` | Detalle de WAPI y consultas fallidas | Cuando algo sale vacío o raro |
 
 Ejemplo de `--table-style github`:
@@ -163,6 +164,7 @@ Busca todo lo relacionado con una o varias entradas. Detecta solo de qué tipo e
 | `-hf, --hostfile ARCHIVO` | Lee las entradas de un archivo (`-` = stdin). Se puede combinar con entradas sueltas |
 | `-t, --type dns,ipam,dhcp` | Solo esos apartados. También se salta sus consultas, así que va más rápido |
 | `--global` | Agrega el Global Search de WAPI, que revisa todos los objetos |
+| `--no-fallback` | No usar el Global Search cuando las consultas específicas de una entrada no encuentran nada |
 | `--regex` | Trata las entradas como expresión regular (con texto o `--global`) |
 | `--no-follow` | Con una MAC, no sigue las IPs encontradas |
 | `--details` | Después de la tabla imprime todos los campos de cada objeto |
@@ -226,10 +228,27 @@ Entries searched (3)
 +--------------------+---------------+-----------+
 
 Summary: entries=3  total=16  DNS=5  IPAM=6  DHCP=5
+Completed in 4.37 s (41 WAPI queries)
 ```
 
 La tabla "Entries searched" sirve para ver de un vistazo qué entradas no encontraron nada
 (`Results` = 0).
+
+Si las consultas específicas de una entrada no encuentran nada, la herramienta prueba sola el
+Global Search de WAPI (coincidencia parcial en todos los tipos de objeto, como la barra de
+búsqueda del Grid Manager). En ese caso el resumen muestra `global_fallback=N`. Con
+`--no-fallback` se desactiva.
+
+Mientras busca, muestra una barra de progreso verde (hecha con `rich`) por stderr (solo en una terminal, así que JSON,
+CSV y pipes quedan limpios):
+
+```
+Progress : ━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━━  50% 0:00:02 2/4 · 19 queries · web01.peski.mx
+```
+
+Al final muestra cuánto tardó y cuántas consultas WAPI hizo
+(`Completed in 4.37 s (41 WAPI queries)`). Con `--format json` esa línea sale por stderr y el
+JSON trae `meta.elapsed_seconds` y `meta.wapi_queries`. `--no-progress` oculta la barra.
 
 ### `--type`
 

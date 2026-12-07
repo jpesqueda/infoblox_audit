@@ -43,6 +43,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -55,12 +56,20 @@ try:
 except ImportError:  # tabulate is optional: there is a built-in fallback
     _tabulate = None
 
-__version__ = "1.0.1"
+try:  # rich draws the progress bar; without it a plain-text bar is used
+    import rich.progress as _rp_cols
+    from rich.console import Console as _RichConsole
+    from rich.progress import Progress as _RichProgress
+except ImportError:
+    _rp_cols = _RichConsole = _RichProgress = None
+
+__version__ = "1.0.2"
 PROG = "infoblox-audit"
 DEFAULT_WAPI_VERSION = "auto"
 FALLBACK_WAPI_VERSION = "2.12"
 DEFAULT_TIMEOUT = 60
 PAGE_SIZE = 1000
+NO_PAGING = {"search"}   # WAPI refuses _paging on these objects
 DEFAULT_LIMIT = 100000
 SECTIONS = ("dns", "ipam", "dhcp")             # values accepted by search --type
 AUDIT_AREAS = ("grid", "dns", "ipam", "dhcp")  # values accepted by audit --type
@@ -286,7 +295,7 @@ class Wapi:
 
     def _paged(self, objtype: str, p: dict, limit: int) -> list[dict]:
         url = f"{self.base}/{objtype}"
-        if _vtuple(self.version) >= (1, 5):
+        if _vtuple(self.version) >= (1, 5) and objtype not in NO_PAGING:
             q = dict(p, _paging="1", _return_as_object="1",
                      _max_results=min(PAGE_SIZE, limit))
             try:
@@ -303,7 +312,12 @@ class Wapi:
                     raise
                 self._log(f"{objtype}: no paging ({e})")
         # Without paging: a negative _max_results truncates instead of failing
-        data = self._raw(url, dict(p, _max_results=-abs(limit)))
+        try:
+            data = self._raw(url, dict(p, _max_results=-abs(limit)))
+        except WapiError as e:
+            if e.status != 400 or "max_results" not in str(e).lower():
+                raise
+            data = self._raw(url, dict(p, _max_results=abs(limit)))
         if isinstance(data, dict):
             data = data.get("result", [data])
         return data
@@ -433,6 +447,125 @@ class Result:
 # Collector: runs the queries and never stops on a single failure
 # ==========================================================================
 
+class Progress:
+    """Progress bar on stderr, drawn with rich.progress ("Progress : ━━━━━━ 75%").
+    It only draws when stderr is a terminal, so piped output, JSON and CSV stay
+    clean. Without rich installed it falls back to a plain-text bar."""
+
+    WIDTH = 30
+
+    def __init__(self, enabled: bool = True, label: str = ""):
+        self.enabled = enabled and sys.stderr.isatty()
+        self.label = label
+        self.total = 0
+        self.done = 0
+        self.current = ""
+        self.queries = 0
+        self.start = time.monotonic()
+        self._rp = None          # rich Progress while it is on screen
+        self._task = None
+        self._last = 0.0
+        self._shown = False
+
+    # ---- public API -----------------------------------------------------
+    def begin(self, total: int, label: str = ""):
+        self.total, self.done = total, 0
+        if label:
+            self.label = label
+        self.draw(force=True)
+
+    def step(self, current: str):
+        self.current = current
+        self.draw(force=True)
+
+    def advance(self):
+        self.done += 1
+        self.draw(force=True)
+
+    def tick(self, what: str = ""):
+        self.queries += 1
+        self.draw()
+
+    def clear(self):
+        if self._rp is not None:
+            self._rp.stop()      # transient: the bar disappears
+            self._rp = self._task = None
+        if self._shown:
+            sys.stderr.write("\r" + " " * max(40, _term_cols() - 1) + "\r")
+            sys.stderr.flush()
+            self._shown = False
+
+    # ---- drawing ----------------------------------------------------------
+    def _info(self) -> str:
+        parts = [f"{self.done}/{self.total}"] if self.total else []
+        parts.append(f"{self.queries} queries")
+        if self.current:
+            parts.append(self.current)
+        return " · ".join(parts)
+
+    def draw(self, force: bool = False):
+        if not self.enabled:
+            return
+        if _RichProgress is not None:
+            self._draw_rich()
+            return
+        now = time.monotonic()
+        if not force and now - self._last < 0.1:
+            return
+        self._last = now
+        if self.total:
+            filled = int(self.WIDTH * self.done / self.total)
+            bar = "#" * filled + "-" * (self.WIDTH - filled)
+            head = f"[{bar}] {100 * self.done / self.total:3.0f}%"
+        else:
+            head = "[" + "".join("#" if (i - self.queries) % 10 < 3 else "-"
+                                 for i in range(self.WIDTH)) + "]"
+        line = f"Progress : {head} {now - self.start:.1f}s {self._info()}"
+        cols = max(40, _term_cols() - 1)
+        sys.stderr.write("\r" + line[:cols].ljust(cols))
+        sys.stderr.flush()
+        self._shown = True
+
+    def _draw_rich(self):
+        if self._rp is None:
+            self._rp = _RichProgress(
+                _rp_cols.TextColumn("[green]Progress :"),
+                _rp_cols.BarColumn(bar_width=self.WIDTH + 10, complete_style="green",
+                                   finished_style="green", pulse_style="green"),
+                _rp_cols.TaskProgressColumn(text_format="[green]{task.percentage:>3.0f}%"),
+                _rp_cols.TimeElapsedColumn(),
+                _rp_cols.TextColumn("[dim]{task.fields[info]}"),
+                console=_RichConsole(stderr=True), transient=True)
+            self._rp.start()
+            self._task = self._rp.add_task(self.label, total=self.total or None,
+                                           completed=self.done, info=self._info())
+            return
+        self._rp.update(self._task, total=self.total or None, completed=self.done,
+                        info=self._info())
+
+
+def _term_cols() -> int:
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except (OSError, ValueError):
+        return 80
+
+
+def _elapsed_text(c) -> str:
+    n = c.progress.queries
+    return f"Completed in {fmt_elapsed(c.elapsed)} ({n} WAPI quer{'y' if n == 1 else 'ies'})"
+
+
+def fmt_elapsed(sec: float) -> str:
+    if sec < 60:
+        return f"{sec:.2f} s"
+    m, s_ = divmod(sec, 60)
+    if m < 60:
+        return f"{int(m)} min {s_:.1f} s"
+    h, m = divmod(int(m), 60)
+    return f"{h} h {m} min {s_:.0f} s"
+
+
 class Collector:
     def __init__(self, wapi: Wapi, view: str | None = None,
                  network_view: str | None = None, limit: int = DEFAULT_LIMIT,
@@ -444,8 +577,11 @@ class Collector:
         self.verbose = verbose
         self.errors: list[str] = []
         self._cache: dict[str, list[dict]] = {}
+        self.progress = Progress(enabled=False)
+        self.elapsed: float | None = None
 
     def q(self, objtype, params=None, fields=None, optional=False, limit=None):
+        self.progress.tick(objtype)
         try:
             return self.w.get(objtype, params, fields, limit or self.limit)
         except (WapiError, requests.RequestException) as e:
@@ -456,6 +592,7 @@ class Collector:
             if not optional:
                 self.errors.append(str(e))
             if self.verbose:
+                self.progress.clear()
                 print(f"[warning] {e}", file=sys.stderr)
             return []
 
@@ -946,6 +1083,7 @@ def cmd_dhcp(c: Collector, args) -> Result:
               [{"network_view": k[0], "network": k[1], "binding_state": k[2], "leases": v}
                for k, v in sorted(cnt.items())], "Lease summary")
         if len(leases) >= args.lease_limit:
+            c.progress.clear()
             print(f"[warning] Reached the limit of {args.lease_limit} leases; "
                   "raise it with --lease-limit.", file=sys.stderr)
     r.summary = {"ranges": len(rngs), "failover": len(fo), "shared_networks": len(sn),
@@ -1153,6 +1291,8 @@ class Searcher:
         self._seen: set[str] = set()
         self.query = ""
         self.query_norm = ""
+        self.fallback = True
+        self.fallbacks: list[str] = []
 
     def _allowed(self, objtype: str) -> bool:
         return self.types is None or objtype == "search" or \
@@ -1315,12 +1455,17 @@ class Searcher:
 
     # ---- WAPI global search ----
     def global_search(self, text: str, regex: bool = False):
-        key = "search_string~" if regex else "search_string"
-        for o in self._q("search", {key: text}):
+        """Like the Grid Manager search bar: 'contains' match, case-insensitive.
+        WAPI 'search_string=' is an exact match, so a regex is used instead."""
+        pattern = text if regex else re.escape(text)
+        for o in self._q("search", {"search_string~": pattern}):
             ref = o.get("_ref", "")
             ot = objtype_from_ref(ref)
-            name = _first(o, "name", "fqdn", "network", "ip_address", "client_hostname",
-                          default=ref.split(":", 1)[-1])
+            name = _first(o, "name", "fqdn", "client_hostname", default="")
+            if not name and o.get("names"):
+                name = ", ".join(map(str, o["names"]))
+            name = name or _first(o, "ip_address", "address", "ipv4addr", "ipv6addr",
+                                  "network", default=ref.split(":", 1)[-1])
             value = _first(o, "ipv4addr", "ipv6addr", "canonical", "ptrdname",
                            "address", "mac", "comment")
             if isinstance(value, list):
@@ -1351,6 +1496,11 @@ class Searcher:
             for ip in sorted(self.by_fqdn(q)):
                 self.by_ip(ip)
         if use_global or kind == "text":
+            self.global_search(self.query_norm or q, regex=regex)
+        elif self.fallback and not any(h.query == q for h in self.hits):
+            # Nothing found with the specific lookups: ask WAPI Global Search, which
+            # covers every object type and matches partially, as the GUI does.
+            self.fallbacks.append(q)
             self.global_search(self.query_norm or q, regex=regex)
         return kind
 
@@ -1513,11 +1663,16 @@ def cmd_search(c: Collector, args) -> Result:
     types = parse_types(args.type, SECTIONS)
     entries = search_entries(args)
     s = Searcher(c, types)
+    s.fallback = not args.no_fallback
     kinds, norms = {}, {}
+    c.progress.begin(len(entries), "Searching")
     for q in entries:
+        c.progress.step(q)
         kinds[q] = s.run(q, args.use_global, args.regex, follow_ips=not args.no_follow)
         if kinds[q] == "mac":
             norms[q] = s.query_norm
+        c.progress.advance()
+    c.progress.clear()
     order = {q: i for i, q in enumerate(entries)}
     hits = sorted(s.hits, key=lambda h: (order.get(h.query, 0),
                                          SECTION_ORDER.get(h.section, 9), h.objtype, h.name))
@@ -1556,6 +1711,8 @@ def cmd_search(c: Collector, args) -> Result:
                  **({"normalized_mac": norms[entries[0]]}
                     if len(entries) == 1 and entries[0] in norms else {}),
                  **dict(Counter(h.section for h in hits))}
+    if s.fallbacks:
+        r.summary["global_fallback"] = len(s.fallbacks)
     r.summary["_hits"] = full
     return r
 
@@ -1735,6 +1892,7 @@ def cmd_report(c: Collector, args) -> Result:
     r.summary = {"structure": parts["structure"].summary, "findings": parts["audit"].summary,
                  "wapi_version": c.w.version, "grid": parts["info"].summary.get("grid")}
     os.makedirs(args.out, exist_ok=True)
+    c.elapsed = time.monotonic() - c.progress.start
     meta = make_meta(c, "report")
     with open(os.path.join(args.out, "infoblox_audit.json"), "w", encoding="utf-8") as f:
         json.dump(result_to_json(r, meta), f, indent=2, ensure_ascii=False, default=str)
@@ -1743,6 +1901,7 @@ def cmd_report(c: Collector, args) -> Result:
     write_csvs(r, args.out)
     with open(os.path.join(args.out, "report.html"), "w", encoding="utf-8") as f:
         f.write(render_html(r, meta))
+    c.progress.clear()
     print(f"Report written to {os.path.abspath(args.out)}/ "
           "(report.html, infoblox_audit.json, structure.txt, *.csv)", file=sys.stderr)
     return r
@@ -1808,6 +1967,8 @@ def make_meta(c: Collector, command: str) -> dict:
     return {"tool": f"{PROG} {__version__}", "command": command,
             "grid_url": c.w.url, "wapi_version": c.w.version,
             "dns_view": c.view, "network_view": c.network_view, "timestamp": now_iso(),
+            "elapsed_seconds": None if c.elapsed is None else round(c.elapsed, 3),
+            "wapi_queries": c.progress.queries,
             "errors": c.errors,
             "unsupported_fields": {k: sorted(v) for k, v in c.w.dropped_fields.items()}}
 
@@ -1927,11 +2088,19 @@ def print_summary(r: Result, c: Collector):
         print("\nSummary: " + "  ".join(
             f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}"
             for k, v in summ.items()))
+    if c.elapsed is not None:
+        print(_elapsed_text(c))
     if c.errors:
         print(f"{len(c.errors)} query(ies) failed (use -v for details).", file=sys.stderr)
         if c.verbose:
             for err in c.errors:
                 print(f"  - {err}", file=sys.stderr)
+
+
+def _elapsed_note(c: Collector):
+    if c.elapsed is not None:
+        print(_elapsed_text(c),
+              file=sys.stderr)
 
 
 def emit(r: Result, c: Collector, args):
@@ -1947,6 +2116,7 @@ def emit(r: Result, c: Collector, args):
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(data)
             print(f"JSON saved to {args.output}", file=sys.stderr)
+            _elapsed_note(c)
         else:
             print(data)
         return
@@ -1954,6 +2124,7 @@ def emit(r: Result, c: Collector, args):
         outdir = args.output or f"infoblox_audit_{r.command}"
         write_csvs(r, outdir, prefix=f"{r.command}_")
         print(f"CSV files saved to {outdir}/", file=sys.stderr)
+        _elapsed_note(c)
         return
     print(f"{PROG} · {r.command} · {meta['grid_url']} · WAPI v{meta['wapi_version']}")
     if r.tree:
@@ -1979,7 +2150,7 @@ COMMON_DEFAULTS = {
     "url": None, "user": None, "password": None, "wapi_version": None, "config": None,
     "insecure": False, "timeout": None, "view": None, "network_view": None,
     "format": "table", "output": None, "limit": DEFAULT_LIMIT, "width": 50,
-    "table_style": "psql", "verbose": False,
+    "table_style": "psql", "verbose": False, "no_progress": False,
 }
 
 
@@ -2020,6 +2191,9 @@ def add_common(p: argparse.ArgumentParser, suppress: bool):
     o.add_argument("--table-style", default=d("table_style"),
                    help="tabulate style: psql (default), grid, simple, github, "
                         "fancy_grid, plain...")
+    o.add_argument("--no-progress", action="store_true", default=d("no_progress"),
+                   help="Do not show the progress bar (it is only drawn on a terminal, "
+                        "on stderr)")
     o.add_argument("-v", "--verbose", action="store_true", default=d("verbose"),
                    help="Show WAPI details and failed queries")
 
@@ -2078,6 +2252,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "the queries of the other sections")
     p.add_argument("--global", dest="use_global", action="store_true",
                    help="Also use the WAPI 'search' object (Grid Manager Global Search)")
+    p.add_argument("--no-fallback", action="store_true",
+                   help="Do not fall back to WAPI Global Search when the specific lookups "
+                        "of an entry find nothing")
     p.add_argument("--regex", action="store_true", help="Treat entries as regular expressions")
     p.add_argument("--no-follow", action="store_true",
                    help="For MACs: do not follow the IPs found (DNS, network, PTR)")
@@ -2136,7 +2313,13 @@ def connect(args, interactive: bool = False) -> Wapi:
 def run_command(w: Wapi, args) -> None:
     c = Collector(w, view=args.view, network_view=args.network_view,
                   limit=args.limit, verbose=args.verbose)
-    emit(COMMANDS[args.command](c, args), c, args)
+    c.progress = Progress(enabled=not args.no_progress, label=args.command.capitalize())
+    try:
+        r = COMMANDS[args.command](c, args)
+    finally:
+        c.progress.clear()
+    c.elapsed = time.monotonic() - c.progress.start
+    emit(r, c, args)
 
 
 def _yn(prompt: str) -> bool:

@@ -37,7 +37,7 @@ Después de cada resultado vuelve a pedir un modo, hasta que escribas `quit`.
 
 ```
 $ infoblox-audit --url gm.example.com
-infoblox-audit 1.0.1 · interactive mode (type 'quit' or press Ctrl+C to exit)
+infoblox-audit 1.0.2 · interactive mode (type 'quit' or press Ctrl+C to exit)
 Username: auditor_ro
 Password:
 Connected to https://gm.example.com · WAPI v2.12.3
@@ -156,6 +156,17 @@ El tipo de cada entrada se detecta solo:
 **`--type`** deja solo los apartados indicados y además se salta las consultas de los
 otros, así que la búsqueda es más rápida.
 
+**Respaldo con Global Search**: si las consultas específicas de una entrada no encuentran
+nada (por ejemplo, un tipo de registro que no cubren o un nombre parcial), la herramienta
+pregunta al Global Search de WAPI. Ese busca coincidencias parciales en todos los tipos de
+objeto, como la barra de búsqueda del Grid Manager. `--no-fallback` lo desactiva; `--global`
+lo agrega siempre.
+
+**Progreso y tiempo**: mientras corre, muestra una barra de progreso verde de `rich`
+(`Progress : ━━━━━━━━━━╺━━━━━━━━  50%`) por stderr (solo en una
+terminal, así que JSON/CSV y pipes quedan limpios; `--no-progress` la oculta). Al final
+muestra `Completed in 4.37 s (41 WAPI queries)`; el JSON trae `meta.elapsed_seconds`.
+
 ## Chequeos de auditoría
 
 - **GRID**: nodo `FAILED/OFFLINE` (CRIT) o `WARNING`; servicios (DNS, DHCP, NTP…) en `FAILED/WARNING`.
@@ -181,6 +192,7 @@ otros, así que la búsqueda es más rápida.
   `upgradestatus`. Si tu usuario no puede leer ese objeto, la columna sale vacía.
 - `tabulate` es una dependencia. Si no está instalado, la herramienta usa su propio
   dibujador de tablas.
+- `rich` dibuja la barra de progreso. Si no está instalado, se usa una barra de texto simple.
 - Probado contra un WAPI simulado, no contra un Grid real. Si algún campo o filtro se
   comporta distinto en tu versión, corre con `-v` y abre un issue con el aviso.
 

@@ -32,7 +32,7 @@ for a new mode until you type `quit`.
 
 ```
 $ infoblox-audit --url gm.example.com
-infoblox-audit 1.0.1 · interactive mode (type 'quit' or press Ctrl+C to exit)
+infoblox-audit 1.0.2 · interactive mode (type 'quit' or press Ctrl+C to exit)
 Username: auditor_ro
 Password:
 Connected to https://gm.example.com · WAPI v2.12.3
@@ -134,6 +134,16 @@ Type / Object type / Name / Value / View instead.
 **`--type`** keeps only the given sections and also skips the queries of the others, so
 it is faster.
 
+**Global Search fallback**: if the specific lookups of an entry find nothing (for example
+a record type they do not cover, or a partial name), the tool asks the WAPI Global Search,
+which matches partially across every object type, like the Grid Manager search bar.
+`--no-fallback` turns this off; `--global` always adds it.
+
+**Progress and timing**: while it runs, a green `rich` progress bar
+(`Progress : ━━━━━━━━━━╺━━━━━━━━  50%`) is shown on stderr (only on a
+terminal, so JSON/CSV and pipes stay clean; `--no-progress` hides it). At the end it prints
+`Completed in 4.37 s (41 WAPI queries)`; the JSON has `meta.elapsed_seconds`.
+
 ## Audit checks
 
 - **GRID**: node `FAILED/OFFLINE` (CRIT) or `WARNING`; services (DNS, DHCP, NTP…) in `FAILED/WARNING`.
@@ -158,6 +168,7 @@ it is faster.
 - The Grid Master role comes from the member `upgrade_group`, the NIOS version from
   `upgradestatus`; if your user cannot read that object the column is empty.
 - `tabulate` is a dependency; without it the tool falls back to a built-in table renderer.
+- `rich` draws the progress bar; without it the tool uses a plain-text bar.
 - Tested against a simulated WAPI, not a live Grid. If a field or filter behaves
   differently on your version, run with `-v` and open an issue with the warning.
 

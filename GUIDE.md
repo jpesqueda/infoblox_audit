@@ -66,7 +66,7 @@ Run the tool **without a command** to start the interactive mode:
 
 ```
 $ infoblox-audit --url gm.peski.mx
-infoblox-audit 1.0.1 · interactive mode (type 'quit' or press Ctrl+C to exit)
+infoblox-audit 1.0.2 · interactive mode (type 'quit' or press Ctrl+C to exit)
 Username: auditor_ro
 Password:
 Connected to https://gm.peski.mx · WAPI v2.12.3
@@ -130,6 +130,7 @@ They work with every command and can go before or after it:
 | `--limit N` | Max objects **per object type** (default 100000) | Quick tests |
 | `--width N` | Max column width (default 50; 0 = no limit) | Wide tables, or to see full text |
 | `--table-style STYLE` | tabulate style | `psql` (default), `grid`, `github` (to paste into Markdown), `simple`, `fancy_grid`, `plain` |
+| `--no-progress` | Hides the progress bar | In scripts or when recording the terminal (the bar is only drawn on a terminal, on stderr) |
 | `-v, --verbose` | WAPI details and failed queries | When something comes back empty or odd |
 
 Example of `--table-style github`:
@@ -163,6 +164,7 @@ automatically:
 | `-hf, --hostfile FILE` | Reads the entries from a file (`-` = stdin). Can be combined with entries on the command line |
 | `-t, --type dns,ipam,dhcp` | Only those sections. Also skips the other sections' queries, so it is faster |
 | `--global` | Adds the WAPI Global Search, which looks at every object |
+| `--no-fallback` | Do not fall back to Global Search when the specific lookups of an entry find nothing |
 | `--regex` | Treats entries as regular expressions (with text or `--global`) |
 | `--no-follow` | For a MAC, does not follow the IPs found |
 | `--details` | After the table, prints every field of each object |
@@ -225,10 +227,26 @@ Entries searched (3)
 +--------------------+---------------+-----------+
 
 Summary: entries=3  total=16  DNS=5  IPAM=6  DHCP=5
+Completed in 4.37 s (41 WAPI queries)
 ```
 
 The "Entries searched" table shows at a glance which entries found nothing
 (`Results` = 0).
+
+When the specific lookups of an entry find nothing, the tool automatically tries the WAPI
+Global Search (partial match on every object type, like the Grid Manager search bar). The
+summary then shows `global_fallback=N`. Use `--no-fallback` to turn it off.
+
+While it searches, a green progress bar (drawn with `rich`) is shown on stderr (only on a terminal, so JSON, CSV and
+pipes stay clean):
+
+```
+Progress : ━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━━  50% 0:00:02 2/4 · 19 queries · web01.peski.mx
+```
+
+At the end the tool prints how long it took and how many WAPI queries it made
+(`Completed in 4.37 s (41 WAPI queries)`). With `--format json` that line goes to stderr and
+the JSON carries `meta.elapsed_seconds` and `meta.wapi_queries`. `--no-progress` hides the bar.
 
 ### `--type`
 
