@@ -24,6 +24,9 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
 [project.urls]
 Homepage = "https://github.com/jpesqueda/infoblox_audit"
 Documentation = "https://github.com/jpesqueda/infoblox_audit/blob/main/GUIDE.md"
@@ -38,3 +41,6 @@ py-modules = ["infoblox_audit"]
 
 [tool.setuptools.dynamic]
 version = { attr = "infoblox_audit.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

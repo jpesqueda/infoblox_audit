@@ -63,7 +63,7 @@ try:  # rich draws the progress bar; without it a plain-text bar is used
 except ImportError:
     _rp_cols = _RichConsole = _RichProgress = None
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 PROG = "infoblox-audit"
 DEFAULT_WAPI_VERSION = "auto"
 FALLBACK_WAPI_VERSION = "2.12"
@@ -191,6 +191,8 @@ class Wapi:
         self.supported_objects: set[str] | None = None
         self._schema: dict[str, set[str] | None] = {}
         self.dropped_fields: dict[str, set[str]] = defaultdict(set)
+        self.truncated: dict[str, int] = {}   # objtype -> limit that was reached
+        self.search_ci_ok: bool | None = None  # Grid accepts 'search_string~:'?
         if verify is False:
             import urllib3
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -305,21 +307,24 @@ class Wapi:
                     out.extend(data.get("result", []) if isinstance(data, dict) else data)
                     nxt = data.get("next_page_id") if isinstance(data, dict) else None
                     if not nxt or len(out) >= limit:
+                        if nxt:
+                            self.truncated[objtype] = limit
                         return out[:limit]
                     data = self._raw(url, {"_page_id": nxt})
             except WapiError as e:
                 if e.status != 400 or "pag" not in str(e).lower():
                     raise
                 self._log(f"{objtype}: no paging ({e})")
-        # Without paging: a negative _max_results truncates instead of failing
-        try:
-            data = self._raw(url, dict(p, _max_results=-abs(limit)))
-        except WapiError as e:
-            if e.status != 400 or "max_results" not in str(e).lower():
-                raise
-            data = self._raw(url, dict(p, _max_results=abs(limit)))
+        # Without paging. WAPI semantics: a POSITIVE _max_results truncates the
+        # result; a NEGATIVE one (and the default, -1000) makes the whole query
+        # fail with HTTP 400 when there are more objects. Ask for one extra
+        # object so a truncation can be detected and reported.
+        data = self._raw(url, dict(p, _max_results=abs(limit) + 1))
         if isinstance(data, dict):
             data = data.get("result", [data])
+        if len(data) > limit:
+            self.truncated[objtype] = limit
+            data = data[:limit]
         return data
 
 
@@ -595,6 +600,11 @@ class Collector:
                 self.progress.clear()
                 print(f"[warning] {e}", file=sys.stderr)
             return []
+
+    def _log_warn(self, msg: str):
+        if self.verbose:
+            self.progress.clear()
+            print(f"[warning] {msg}", file=sys.stderr)
 
     def cached(self, key: str, fn: Callable[[], list[dict]]) -> list[dict]:
         if key not in self._cache:
@@ -1258,6 +1268,40 @@ SKIP_HOSTFILE = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loo
                  "ip6-mcastprefix"}
 
 
+# Characters with a meaning in a POSIX/PCRE regex. Python's re.escape() also
+# escapes '-', ' ', '#', '&', '~'..., and an escaped ordinary character such
+# as '\-' is undefined in POSIX regex: NIOS may not read it as a literal '-',
+# so names like 'srv-web01' could silently match nothing.
+_RX_META = set(".^$*+?()[]{}|\\")
+
+
+def wapi_escape(text: str) -> str:
+    """Escape a literal for a WAPI '~' search, touching only real metacharacters."""
+    return "".join(f"\\{ch}" if ch in _RX_META else ch for ch in text)
+
+
+def ci_regex(pattern: str) -> str:
+    """Make a regex case-insensitive without flags: letters -> [aA]. Letters
+    after a backslash or inside [...] are left alone."""
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        if ch.isalpha() and not in_class and ch.lower() != ch.upper():
+            out.append(f"[{ch.lower()}{ch.upper()}]")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def read_hostfile(path: str) -> list[str]:
     """One entry per line (FQDN, IP, MAC or text); '#' starts a comment. Lines with
     several tokens (e.g. /etc/hosts: '10.0.0.5 web01 web01.example.com') add each
@@ -1301,17 +1345,20 @@ class Searcher:
     def _q(self, objtype, params, fields=None):
         if not self._allowed(objtype):
             return []
-        return self.c.q(objtype, params, fields, limit=1000)
+        return self.c.q(objtype, params, fields)   # uses --limit (default 100000)
 
     def _add(self, h: Hit):
         if self.types is not None and h.section.lower() not in self.types:
             return
         h.query = self.query
-        key = f"{self.query}|{h.ref}"
-        sig = f"{self.query}|{h.objtype}|{h.name}|{h.value}|{h.view}"
-        if (h.ref and key in self._seen) or sig in self._seen:
+        # Same object = same _ref. The name/value signature is only used for
+        # objects without _ref: two distinct objects can share name, value and
+        # view (e.g. one name in two zones) and both must be listed.
+        key = (f"{self.query}|{h.ref}" if h.ref else
+               f"{self.query}|{h.objtype}|{h.name}|{h.value}|{h.view}")
+        if key in self._seen:
             return
-        self._seen.update((key, sig) if h.ref else (sig,))
+        self._seen.add(key)
         self.hits.append(h)
 
     def _hit(self, objtype, o, name, value, view=None):
@@ -1454,11 +1501,49 @@ class Searcher:
                       f"mac={o.get('mac', '')} {o.get('username', '')}".strip(), "")
 
     # ---- WAPI global search ----
-    def global_search(self, text: str, regex: bool = False):
+    def _search_text(self, pattern: str) -> list[dict]:
+        """search_string regex, case-insensitive like the GUI. Plain '~' is
+        case-sensitive in WAPI, so 'Web01' would miss 'web01'. '~:' (regex +
+        case-insensitive) is tried first; if the Grid refuses it, the pattern
+        itself is made case-insensitive ([wW][eE][bB]01)."""
+        if not self._allowed("search"):
+            return []
+        c = self.c
+        if c.w.search_ci_ok is not False:
+            c.progress.tick("search")
+            try:
+                out = c.w.get("search", {"search_string~:": pattern}, None, c.limit)
+                c.w.search_ci_ok = True
+                return out
+            except WapiError as e:
+                if e.status == 401:
+                    raise
+                if e.status != 400 or c.w.search_ci_ok:
+                    c.errors.append(f"search: {e}")   # bad regex, timeout...
+                    c._log_warn(f"search: {e}")
+                    return []
+                c._log_warn(f"search_string~: refused ({e}); using [aA] classes")
+                c.w.search_ci_ok = False
+            except requests.RequestException as e:
+                if isinstance(e, requests.exceptions.SSLError):
+                    raise
+                c.errors.append(f"search: {e}")
+                return []
+        return self._q("search", {"search_string~": ci_regex(pattern)})
+
+    def global_search(self, text: str, regex: bool = False, kind: str = "text"):
         """Like the Grid Manager search bar: 'contains' match, case-insensitive.
-        WAPI 'search_string=' is an exact match, so a regex is used instead."""
-        pattern = text if regex else re.escape(text)
-        for o in self._q("search", {"search_string~": pattern}):
+        WAPI 'search_string=' is an exact match, so a regex is used instead.
+        For an IP or a MAC the dedicated 'address=' / 'mac_address=' searches
+        are added: they find objects that only hold the address in a
+        structured field (host addresses, leases, fixed addresses...)."""
+        pattern = text if regex else wapi_escape(text)
+        objs = list(self._search_text(pattern))
+        if kind == "ip":
+            objs += self._q("search", {"address": text})
+        elif kind == "mac":
+            objs += self._q("search", {"mac_address": text})
+        for o in objs:
             ref = o.get("_ref", "")
             ot = objtype_from_ref(ref)
             name = _first(o, "name", "fqdn", "client_hostname", default="")
@@ -1496,12 +1581,12 @@ class Searcher:
             for ip in sorted(self.by_fqdn(q)):
                 self.by_ip(ip)
         if use_global or kind == "text":
-            self.global_search(self.query_norm or q, regex=regex)
+            self.global_search(self.query_norm or q, regex=regex, kind=kind)
         elif self.fallback and not any(h.query == q for h in self.hits):
             # Nothing found with the specific lookups: ask WAPI Global Search, which
             # covers every object type and matches partially, as the GUI does.
             self.fallbacks.append(q)
-            self.global_search(self.query_norm or q, regex=regex)
+            self.global_search(self.query_norm or q, regex=regex, kind=kind)
         return kind
 
 
@@ -1713,6 +1798,11 @@ def cmd_search(c: Collector, args) -> Result:
                  **dict(Counter(h.section for h in hits))}
     if s.fallbacks:
         r.summary["global_fallback"] = len(s.fallbacks)
+    if c.w.truncated:
+        r.summary["truncated"] = dict(c.w.truncated)
+        print(f"[warning] Results cut at --limit for: "
+              f"{', '.join(f'{k} ({v})' for k, v in c.w.truncated.items())}. "
+              f"Raise --limit to see everything.", file=sys.stderr)
     r.summary["_hits"] = full
     return r
 

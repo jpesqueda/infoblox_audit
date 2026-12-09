@@ -196,6 +196,18 @@ muestra `Completed in 4.37 s (41 WAPI queries)`; el JSON trae `meta.elapsed_seco
 - Probado contra un WAPI simulado, no contra un Grid real. Si algún campo o filtro se
   comporta distinto en tu versión, corre con `-v` y abre un issue con el aviso.
 
+## Pruebas
+
+El modo search tiene pruebas que se ejecutan contra un Grid simulado en memoria
+(`tests/fake_wapi.py`) que aplica las reglas de WAPI sobre `_max_results`,
+paginación, escape de regex y mayúsculas. No hace falta un Infoblox real. CI las
+ejecuta en cada push.
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -v
+```
+
 ## Publicar versiones
 
 Las versiones se publican solas. Para sacar una nueva:

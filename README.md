@@ -172,6 +172,17 @@ terminal, so JSON/CSV and pipes stay clean; `--no-progress` hides it). At the en
 - Tested against a simulated WAPI, not a live Grid. If a field or filter behaves
   differently on your version, run with `-v` and open an issue with the warning.
 
+## Tests
+
+The search mode has a test suite that runs against an in-memory Grid
+(`tests/fake_wapi.py`) applying the WAPI rules on `_max_results`, paging,
+regex escaping and case. No real Infoblox is needed. CI runs it on every push.
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -v
+```
+
 ## Releasing
 
 Releases are automated. To publish a new version:
