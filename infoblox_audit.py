@@ -192,6 +192,7 @@ class Wapi:
         self._schema: dict[str, set[str] | None] = {}
         self.dropped_fields: dict[str, set[str]] = defaultdict(set)
         self.truncated: dict[str, int] = {}   # objtype -> limit that was reached
+        self.search_ci_ok: bool | None = None  # Grid accepts 'search_string~:'?
         if verify is False:
             import urllib3
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1500,8 +1501,6 @@ class Searcher:
                       f"mac={o.get('mac', '')} {o.get('username', '')}".strip(), "")
 
     # ---- WAPI global search ----
-    _ci_ok: bool | None = None     # does the Grid accept 'search_string~:'?
-
     def _search_text(self, pattern: str) -> list[dict]:
         """search_string regex, case-insensitive like the GUI. Plain '~' is
         case-sensitive in WAPI, so 'Web01' would miss 'web01'. '~:' (regex +
@@ -1510,21 +1509,21 @@ class Searcher:
         if not self._allowed("search"):
             return []
         c = self.c
-        if Searcher._ci_ok is not False:
+        if c.w.search_ci_ok is not False:
             c.progress.tick("search")
             try:
                 out = c.w.get("search", {"search_string~:": pattern}, None, c.limit)
-                Searcher._ci_ok = True
+                c.w.search_ci_ok = True
                 return out
             except WapiError as e:
                 if e.status == 401:
                     raise
-                if e.status != 400 or Searcher._ci_ok:
+                if e.status != 400 or c.w.search_ci_ok:
                     c.errors.append(f"search: {e}")   # bad regex, timeout...
                     c._log_warn(f"search: {e}")
                     return []
                 c._log_warn(f"search_string~: refused ({e}); using [aA] classes")
-                Searcher._ci_ok = False
+                c.w.search_ci_ok = False
             except requests.RequestException as e:
                 if isinstance(e, requests.exceptions.SSLError):
                     raise

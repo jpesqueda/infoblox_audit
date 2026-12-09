@@ -28,10 +28,13 @@ jobs:
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt ruff
+          pip install -r requirements.txt ruff pytest
 
       - name: Lint (ruff, errores de sintaxis y pyflakes)
         run: ruff check --select E9,F .
+
+      - name: Pruebas del modo search (Grid WAPI simulado)
+        run: python -m pytest -v tests
 
       - name: Compilar
         run: python -m py_compile infoblox_audit.py
